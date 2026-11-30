@@ -1,11 +1,16 @@
 {
   "version": 2,
-  "builds": [
-    { "src": "server.ts", "use": "@vercel/node" },
-    { "src": "public/**", "use": "@vercel/static" }
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/robots.txt", "destination": "/api/index" },
+    { "source": "/sitemap.xml", "destination": "/api/index" },
+    { "source": "/llms.txt", "destination": "/api/index" },
+    { "source": "/admin", "destination": "/api/index" },
+    { "source": "/debug-call", "destination": "/api/index" },
+    { "source": "/debug-tts", "destination": "/api/index" },
+    { "source": "/(.*)", "destination": "/api/index" }
   ],
-  "routes": [
-    { "src": "/api/(.*)", "dest": "server.ts" },
-    { "src": "/(.*)", "dest": "server.ts" }
-  ]
+  "functions": { "api/index.ts": { "maxDuration": 60, "memory": 1024 } }
 }
