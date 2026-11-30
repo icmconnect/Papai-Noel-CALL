@@ -19,6 +19,8 @@ import {playSantaAudio, stopCurrentSantaVoice, unlockAudioContext} from '../util
 
 interface DebugPanelProps {
   onBack: () => void;
+  isProdMode?: boolean;
+  onAdminAuthenticated?: (token: string) => void;
 }
 
 const VOICE_OPTIONS = [
@@ -43,7 +45,11 @@ interface DebugTtsResponse {
   error?: string;
 }
 
-export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
+export const DebugPanel: React.FC<DebugPanelProps> = ({
+  onBack,
+  isProdMode = import.meta.env.PROD,
+  onAdminAuthenticated,
+}) => {
   const [name, setName] = useState('Vinicius');
   const [age, setAge] = useState('12');
   const [praise, setPraise] = useState('tomou banho sem reclamar seu fedido');
@@ -67,15 +73,93 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
       return '';
     }
   });
+  const [serverIsProd, setServerIsProd] = useState<boolean>(isProdMode);
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
+  const [isAuthenticatedAdmin, setIsAuthenticatedAdmin] = useState<boolean>(false);
+  const [authInput, setAuthInput] = useState<string>('');
+  const [authError, setAuthError] = useState<string | null>(null);
   const [overwriteBank, setOverwriteBank] = useState(false);
+  const [extraNamesInput, setExtraNamesInput] = useState('');
   const [bankFiles, setBankFiles] = useState<AudioBankFileItem[]>([]);
+  const [bankNamesInfo, setBankNamesInfo] = useState<{
+    totalNames: number;
+    names: Array<{name: string; slug: string; filename: string; exists: boolean}>;
+    genericClips: string[];
+    liveTtsNote?: string;
+  } | null>(null);
   const [isLoadingBankList, setIsLoadingBankList] = useState(false);
   const [isGeneratingBank, setIsGeneratingBank] = useState(false);
   const [bankError, setBankError] = useState<string | null>(null);
   const [bankSummary, setBankSummary] = useState<BankGenerateSummary | null>(null);
 
+  const verifyAdminSessionToken = useCallback(
+    async (candidateToken: string) => {
+      const clean = candidateToken.trim();
+      setAuthError(null);
+      try {
+        const res = await fetch('/api/debug/status', {
+          headers: clean ? {'x-admin-token': clean} : undefined,
+        });
+        const data = (await res.json().catch(() => null)) as {
+          authenticated?: boolean;
+          environment?: string;
+        } | null;
+        if (data?.environment === 'production') {
+          setServerIsProd(true);
+        }
+        const ok = Boolean(data?.authenticated);
+        setIsAuthenticatedAdmin(ok);
+        if (ok && clean) {
+          setAdminToken(clean);
+          try {
+            sessionStorage.setItem('santa_admin_token', clean);
+          } catch {
+            // Ignore storage errors
+          }
+          onAdminAuthenticated?.(clean);
+        } else if (clean) {
+          setAuthError('Token Admin inválido ou não autorizado pelo servidor.');
+        }
+        return ok;
+      } catch {
+        setAuthError('Falha ao validar Token Admin.');
+        return false;
+      } finally {
+        setIsCheckingAuth(false);
+      }
+    },
+    [onAdminAuthenticated]
+  );
+
+  const loadBankNames = useCallback(async () => {
+    try {
+      const res = await fetch('/api/bank/names');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        total?: number;
+        totalNames?: number;
+        names?: Array<{name: string; slug: string; filename: string; exists: boolean}>;
+        genericClips?: string[];
+        liveTtsNote?: string;
+      };
+      if (Array.isArray(data?.names)) {
+        setBankNamesInfo({
+          totalNames: data.total ?? data.totalNames ?? data.names.length,
+          names: data.names,
+          genericClips: Array.isArray(data.genericClips) ? data.genericClips : [],
+          liveTtsNote: data.liveTtsNote,
+        });
+      }
+    } catch {
+      // Ignore silent bank names load failure
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
+    void verifyAdminSessionToken(adminToken);
+    void loadBankNames();
+
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then((data: {ttsVoice?: string} | null) => {
@@ -89,6 +173,7 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleTestVoice = async (e: React.FormEvent) => {
@@ -188,12 +273,13 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
         throw new Error(data.error || `Erro HTTP ${res.status}`);
       }
       setBankFiles(Array.isArray(data.files) ? data.files : []);
+      void loadBankNames();
     } catch (err) {
       setBankError(err instanceof Error ? err.message : 'Erro ao listar arquivos do banco.');
     } finally {
       setIsLoadingBankList(false);
     }
-  }, [adminToken]);
+  }, [adminToken, loadBankNames]);
 
   const handleGenerateBank = async () => {
     const token = adminToken.trim();
@@ -211,7 +297,10 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
           'Content-Type': 'application/json',
           'x-admin-token': token,
         },
-        body: JSON.stringify({overwrite: overwriteBank}),
+        body: JSON.stringify({
+          overwrite: overwriteBank,
+          extraNames: extraNamesInput,
+        }),
       });
       const data = (await res.json()) as BankGenerateSummary & {error?: string};
       if (!res.ok) {
@@ -221,6 +310,7 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
       if (Array.isArray(data.files)) {
         setBankFiles(data.files);
       }
+      void loadBankNames();
     } catch (err) {
       setBankError(err instanceof Error ? err.message : 'Falha ao gerar Banco de Vozes.');
     } finally {
@@ -232,6 +322,84 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
     playedEngine === 'browser'
       ? 'browser'
       : result?.voiceSource || (result?.audioBase64 ? 'gemini-tts' : 'browser');
+
+  const isLockedInProduction = serverIsProd && !isAuthenticatedAdmin;
+
+  if (isLockedInProduction) {
+    return (
+      <div className="relative z-10 min-h-[100dvh] flex items-center justify-center px-4 py-8">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setIsCheckingAuth(true);
+            void verifyAdminSessionToken(authInput);
+          }}
+          className="w-full max-w-md rounded-3xl border border-[#D4AF37]/40 bg-[#13151C] p-6 sm:p-8 space-y-5 shadow-2xl"
+        >
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#F5D97E]">
+              <KeyRound className="w-4 h-4 text-[#D4AF37]" aria-hidden="true" />
+              Acesso Restrito (Produção)
+            </span>
+            <button
+              type="button"
+              onClick={handleBack}
+              className="min-h-[36px] px-3 rounded-lg text-xs font-medium text-[#D1D5DB] hover:bg-white/5 cursor-pointer"
+            >
+              Voltar
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            <h1
+              className="text-xl font-semibold text-[#F7F4EC]"
+              style={{fontFamily: 'var(--font-display)'}}
+            >
+              Painel Administrativo
+            </h1>
+            <p className="text-xs sm:text-sm text-[#A8A396]">
+              Informe o <strong className="text-white">ADMIN_TOKEN</strong> configurado no servidor
+              para acessar os diagnósticos em produção.
+            </p>
+          </div>
+
+          {authError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-400/40 bg-red-950/60 px-3.5 py-2.5 text-xs text-red-100"
+            >
+              {authError}
+            </div>
+          )}
+
+          <input
+            type="password"
+            value={authInput}
+            onChange={(e) => setAuthInput(e.target.value)}
+            placeholder="Cole o ADMIN_TOKEN"
+            autoComplete="off"
+            required
+            className="w-full min-h-[48px] px-4 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37]"
+          />
+
+          <button
+            type="submit"
+            disabled={isCheckingAuth}
+            className="w-full min-h-[48px] rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:bg-[#E5C454] cursor-pointer disabled:opacity-60"
+          >
+            {isCheckingAuth ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>Verificando...</span>
+              </>
+            ) : (
+              <span>Desbloquear Painel</span>
+            )}
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="relative z-10 min-h-[100dvh] pb-16">
@@ -509,8 +677,8 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
                 Banco de Vozes
               </h2>
               <p className="text-sm text-[#A8A396]">
-                Gera saudações em WAV para os 120 nomes mais comuns do Brasil (IBGE) + 6 clipes
-                genéricos de chamada, com intervalo de 300ms entre sínteses.
+                Gera saudações em WAV para os 120 nomes mais comuns do Brasil (IBGE) + 9 clipes
+                genéricos (incluindo despedida e fallbacks de conversa), com intervalo de 300ms entre sínteses.
               </p>
             </div>
           </div>
@@ -521,7 +689,7 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
                 Atenção de Cota & Faturamento Google Cloud
               </p>
               <p className="text-xs text-amber-100/90 leading-relaxed">
-                Para gerar ~126 áudios sem esbarrar no limite gratuito (3 RPM / 10 RPD),{' '}
+                Para gerar ~129 áudios sem esbarrar no limite gratuito (3 RPM / 10 RPD),{' '}
                 <strong className="text-white">ative cartão + alerta de R$20</strong> antes de rodar em lote.
               </p>
             </div>
@@ -578,6 +746,20 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
                   className="w-full min-h-[48px] pl-10 pr-4 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37]"
                 />
               </div>
+            </div>
+
+            <div className="space-y-2">
+              <label htmlFor="debug-extra-names" className="block text-sm font-medium text-[#E5E0D4]">
+                Nomes extras (separados por vírgula)
+              </label>
+              <input
+                id="debug-extra-names"
+                type="text"
+                value={extraNamesInput}
+                onChange={(e) => setExtraNamesInput(e.target.value)}
+                placeholder="Ex: Arthur, Maitê, Bento, Joaquim"
+                className="w-full min-h-[44px] px-4 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37]"
+              />
             </div>
 
             <label
@@ -668,6 +850,38 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
             </div>
           )}
 
+          {bankNamesInfo && (
+            <div className="rounded-2xl border border-white/10 bg-[#0B0C10] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#F5D97E]">
+                  120 Nomes do Banco ({bankNamesInfo.names.filter((n) => n.exists).length}/
+                  {bankNamesInfo.totalNames} em disco)
+                </span>
+                <span className="text-[11px] text-[#A8A396]">
+                  {bankNamesInfo.liveTtsNote ||
+                    'Nomes fora desta lista são sintetizados via TTS ao vivo na chamada.'}
+                </span>
+              </div>
+              <div className="max-h-40 overflow-y-auto flex flex-wrap gap-1.5">
+                {bankNamesInfo.names.map((item) => (
+                  <button
+                    key={item.slug}
+                    type="button"
+                    onClick={() => setName(item.name)}
+                    title={`${item.filename} — ${item.exists ? 'Em disco' : 'Ainda não gerado'}`}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                      item.exists
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/25'
+                        : 'bg-white/5 border-white/10 text-[#9CA3AF] hover:border-white/25'
+                    }`}
+                  >
+                    {item.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="space-y-2.5">
             <div className="flex items-center justify-between text-xs text-[#A8A396]">
               <span className="font-semibold text-[#E5E0D4] flex items-center gap-1.5">
@@ -675,8 +889,8 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({onBack}) => {
                 <span>Arquivos no banco ({bankFiles.length})</span>
               </span>
               <span>
-                Estimativa lote completo (126 áudios):{' '}
-                <strong className="text-[#F5D97E]">R$ {(126 * 0.012).toFixed(2).replace('.', ',')}</strong>
+                Estimativa lote completo (129 áudios):{' '}
+                <strong className="text-[#F5D97E]">R$ {(129 * 0.012).toFixed(2).replace('.', ',')}</strong>
               </span>
             </div>
 

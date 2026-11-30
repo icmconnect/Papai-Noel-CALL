@@ -1,147 +1,183 @@
 # Arquitetura e Documentação Técnica — Chamada Mágica do Papai Noel
 
-> **Documento sincronizado com o código atual do repositório em 26/11/2026.**
-> Descreve fielmente a arquitetura real em produção/desenvolvimento, rotas, variáveis de ambiente, máquina de estados de chamada, pipeline de áudio/voz (Gemini TTS + DSP), sistema de pagamentos Asaas, indicações, banco de vozes em disco e painel administrativo (`/admin`).
+> **Documento sincronizado com o código atual do repositório em 30/11/2026.**
+> Descreve fielmente toda a árvore de pastas e subpastas, variáveis de ambiente, rotas backend/frontend, integrações Asaas + Firestore, Modo Debug Global, máquina de estados da chamada, sincronia por duração decodificada real (`durationMs`), crossfades A/B e preload progressivo de vídeo, pipeline de voz/DSP (Gemini TTS + WaveShaper `-1 dBFS` + normalização `0.89`), banco de vozes em disco (129 WAVs), resiliência operacional e painel administrativo (`/admin`).
 
 ---
 
 ## 1. Visão Geral da Arquitetura
 
-O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v4** servida por um backend **Node.js + Express** (`server.ts`) com suporte a **PWA** (`vite-plugin-pwa`, Service Worker customizado em `src/sw.js` compatível com `Range` requests de vídeo MP4 no iOS Safari).
+O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v4** servida por um backend **Node.js + Express** (`server.ts`) com suporte a **PWA** (`vite-plugin-pwa`, Service Worker customizado em `src/sw.js` compatível com `Range` requests de vídeo MP4 no iOS Safari) e persistência em **Cloud Firestore** (`firebase-admin` / coleção `asaas_buyers`) com fallback em memória.
 
-### Principais Capacidades
+### Principais Capacidades e Melhorias Implementadas
 1. **Chamadas de Vídeo Personalizadas (4 planos de vídeo: `15s`, `30s`, `60s`, `familia`)**:
-   - Vídeo em tela cheia 9:16 com troca suave de estados (`hello`, `talking`, `listening`, `goodbye`), câmera frontal do usuário em PIP com recuperação automática de faixa (`ended`/`muted`) e cronômetro wall-clock iniciado ao atender.
-   - Roteiro de **3 atos pré-gerados em paralelo** no `POST /api/santa/greeting` (`greeting`, `bridge` para planos ≥ 30s, `farewell` ≤ 90 chars) e conversa por voz ao vivo nos planos interativos (`60s` e `familia`) via Web Speech API + fallback `MediaRecorder` -> `POST /api/santa/reply`.
-2. **Plano Isca "Áudio Mágico" (`audio` — R$ 4,90)**:
-   - Gera mensagem de voz personalizada do Papai Noel (`POST /api/santa/audio`) entregue por link único (`/?audio=...&token=...`), com card visual em PNG (Canvas `1080×1350`), download do áudio/pacote, compartilhamento no WhatsApp e auto-retry silencioso em background (3x a cada 20s) em caso de erro temporário de cota.
-3. **Gate de Pagamento Asaas + Tokens HMAC-SHA256**:
-   - Checkout via links Asaas por plano (`ASAAS_LINK_*`), confirmação dupla (`POST /api/pay/confirm` consultando API Asaas + cache de webhook), webhook assinado (`POST /api/pay/asaas`), validação de token (`POST /api/pay/validate-token`) e bloqueio HTTP `402` sem direito pago válido.
-4. **Cadastro de Pais, "Minhas Magias" e Programa de Indicações (5 -> 1)**:
-   - Registro pós-pagamento (`POST /api/parents/register`) com sessão assinada em cookie `HttpOnly`/`SameSite=None`/`Partitioned` (`santa_parent_session`), envio de digest diário para o dono via Resend (`RESEND_API_KEY`), rastreamento de conversões por `?ref=<parentId>` (5 indicações pagas = 1 crédito grátis de chamada `60s`) e tela **Minhas Magias**.
-5. **Banco de Vozes Pré-Gerado + Painel Admin (`/admin`)**:
-   - Lista `TOP_NAMES` com 120 nomes brasileiros populares (60 meninos + 60 meninas deduplicados por slug) + 6 clipes genéricos gravados em `public/audio/bank/*.wav` via `POST /api/admin/bank/generate` e servidos com latência ~0ms.
-   - Painel administrativo somente leitura em `/admin` (protegido por `ADMIN_TOKEN`) com 4 tabelas operacionais e exportação CSV segura.
+   - **Duração comunicada com precisão**: rótulos ajustados para `"cerca de 15s"`, `"cerca de 30s"`, `"cerca de 60s"` e `"Cerca de 60s por chamada"`, alinhados à duração real dos áudios gerados.
+   - **Vídeo em tela cheia `9:16` com Dual-Buffer A/B (`videoA` / `videoB`)**:
+     - Trocas de estado (`hello -> talking <-> listening -> goodbye`) usam **crossfade suave de `700ms ease-in-out`** com escala (`scale(1.03)` -> `scale(1)`) e `brightness(1.02)`, totalmente independente da fila de áudio.
+     - **Self-crossfade de loop (`300ms`)**: quando o mesmo clipe está chegando ao fim do loop (`duration - 0.34s`), alterna `videoA <-> videoB` no mesmo src começando do instante `0`, eliminando cortes secos.
+   - **Pré-carregamento progressivo seletivo**: faz fetch com `ReadableStream` e barra de progresso `0–100%` **apenas** para `santa-hello.mp4` e `santa-goodbye.mp4` no mount; `santa-talking.mp4` e `santa-listening.mp4` carregam sob demanda para economizar rede móvel e acelerar o início da chamada.
+   - **PiP local resiliente (`cameraUnavailable`)**: exibe placeholder/skeleton animado (`pipReady`) até `onLoadedData` (com timeout de segurança de `3000ms`); caso a permissão de câmera seja negada ou o dispositivo não possua câmera, oculta o PiP silenciosamente sem interromper a chamada.
+   - **Detecção de WebView in-app**: na abertura (`App.tsx`), detecta navegadores internos de apps (`FBAN|FBAV|Instagram|WhatsApp|Line/|MicroMessenger|wv`) e exibe banner orientando *"Abra no Safari ou Chrome para melhor câmera e áudio"* com botão de copiar link.
+   - **Sincronia real por `durationMs` + Fila única de áudio**:
+     - `audioEngine.ts` expõe `durationMs` do `AudioBuffer` decodificado (tanto no retorno quanto em `onStart`). Nunca utiliza `window.speechSynthesis` (100% removido).
+     - `unlockAudioContext()` é chamado sincronamente no clique de **Atender**.
+     - Clipe `santa-hello.mp4` faz loop enquanto o greeting toca, limitado a **`6000ms`**, e depois transiciona para `talking`.
+     - **Ato 2 (`bridge`)**: inicia em `max(tempoAgendadoDoPlano, fimDoAudioAto1 + 300ms)`.
+     - **Ato 3 (`farewell`)**: preserva o piso **`T-3s` (`15s`) / `T-6s` (demais planos)** e dispara em `max(piso, fimDoAudioAto2 + 300ms)`, aplicando fade-out de `250ms` em qualquer áudio ativo, travando o vídeo em `santa-goodbye.mp4`, ocultando microfone/`"Ouvindo..."`, exibindo `"Feliz Natal!"` apenas no `onEnd` do áudio de despedida e **congelando o último frame** (`freezeFarewellLastFrame` / `video.pause()`) ao concluir.
+   - **Variação automática entre chamadas (`callCount`)**: rastreia chamadas por `(parentId + childName)`, injeta seed no Gemini, rotaciona roteiros do `bridge` e motivos de despedida (`duendes`, `mamae`, `renas`, `carta`).
+   - **Conversa ao vivo (`60s` e `familia`)**: escuta automática (`SpeechRecognition`) com pill `"Ouvindo..."` + medidor de 4 barras; dica `"Fale pertinho do celular"` após `6s` sem retorno (com 1 reinício automático); **botão circular compacto (`40×40px`)** no canto inferior direito (sem barra amarela larga); teto de `2600ms` no `/api/santa/reply` alternando **`/audio/bank/reply_fallback_1.wav`** e **`reply_fallback_2.wav`** vindos do disco (e mesmo fallback em `429`, sem cartão de erro).
+2. **Plano "Áudio Mágico" (`audio` — R$ 4,90)**:
+   - Exibe título `"Áudio Mágico"` com `"SÓ ÁUDIO · SEM CHAMADA"` (sem tag `"ISCA"`).
+   - Gera mensagem de voz personalizada (`POST /api/santa/audio`) com 1 TTS + 1 retry em `429` + fallback automático para clipe genérico do banco (`ola_generico.wav`), entregue por link único (`/?audio=...&token=...`), card PNG (`1080×1350`) usando o domínio oficial (`APP_URL` / origem limpa), download, WhatsApp e auto-retry.
+3. **Prévia de Voz de 5s + Checkout Asaas Completo + Firestore**:
+   - No `ParentPanel.tsx`, o botão **"🔊 Ouvir prévia da voz (5s)"** reproduz `/audio/bank/ola_<slug>.wav` (ou `ola_generico.wav`) direto do disco, com cap e fade-out em `5000ms` e custo **zero** de TTS antes do pagamento.
+   - Criação de link de pagamento (`POST /api/pay/create-link`), QR Code Pix transparente (`POST /api/pay/create-pix`), polling (`GET /api/pay/status/:paymentId`), webhook assinado (`POST /api/pay/asaas`), confirmação direta (`POST /api/pay/confirm`) e persistência na coleção Firestore **`asaas_buyers`**.
+4. **Modo Debug Global Multi-Domínio**:
+   - `GET /api/debug/status` e `POST /api/debug/unlock-all-plans` funcionam em `localhost`, `ais-pre-*.run.app` e domínios customizados, protegidos por `ADMIN_TOKEN` (`x-admin-token` via `sessionStorage` ou `?debug=true&adminToken=...`).
+   - Switch **"🔓 Modo Teste (Sem Pagamento)"** e badge **"MODO DEBUG ATIVO"** no `ParentPanel.tsx` para pular checkout em testes autorizados.
+5. **Banco de Vozes em Disco + Modo Bank-First (Tier 1 100 RPD) + Painel Admin (`/admin`)**:
+   - Lista `TOP_NAMES` (**120 nomes brasileiros**) + **9 clipes genéricos** (`ola_generico`, `ponte_generica`, 4 despedidas por motivo, `despedida_generica`, `reply_fallback_1`, `reply_fallback_2`) = **129 arquivos WAV** normalizados para pico **`0.89`**, além de suporte a `extraNames` via `DebugPanel.tsx` e grade clicável (`GET /api/bank/names`).
+   - **Modo Bank-First (T9)**: Ato 1 (`greeting`) usa `ola_<slug>.wav/.mp3` do banco em todos os planos quando o nome existir (TTS ao vivo apenas se não estiver no banco); Ato 3 (`farewell`) usa sempre o banco (`0 TTS`); plano `15s` opera com `0 TTS` quando o nome está no banco; planos `30s`/`60s`/`familia` concentram elogio + conselho + pergunta do presente apenas no `bridge` (`1 TTS`).
+   - Painel `/admin` protegido por `ADMIN_TOKEN` com compradores (`asaas_buyers`), pagamentos Asaas, pais, indicações (5 -> 1), banco de áudios e exportação CSV segura.
+6. **Hardening Operacional & Resiliência**:
+   - Rate limiters por IP em criação de PIX (`10 req/min`) e link de pagamento (`12 req/min`), além de `/api/santa/reply` e `/api/santa/audio`.
+   - Self keep-alive ping a cada `4 minutos` (`keepAliveTimer.unref()`) para evitar cold start.
+   - `GET /api/health` expõe `firestoreConnected`, `ttsCallsToday` (contador diário de chamadas TTS ao vivo), chaves ativas e modelo/voz configurados.
+   - Alertas operacionais automáticos via Resend (`sendOperationalAlertViaResend`) para `tts-429`, **`tts-daily-80` (> 80 chamadas TTS/dia)**, `asaas-webhook` e `pix-create`.
 
 ---
 
-## 2. Estrutura de Pastas e Arquivos
+## 2. Estrutura Completa de Pastas, Subpastas e Arquivos
 
 ```text
 /
-├── .env.example                    # Modelo de variáveis de ambiente base
-├── .gitignore                      # Regras de exclusão Git
-├── ARQUITETURA_E_DOCUMENTACAO.md   # Este documento técnico
-├── bun.lock                        # Lockfile presente no ambiente
-├── index.html                      # HTML raiz (pt-BR, SEO, Open Graph, Twitter Card, JSON-LD Product+5 Offers e FAQPage)
-├── metadata.json                   # Metadados do app, permissões (câmera/microfone) e MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API
-├── package.json                    # Scripts (dev, start, build, preview, clean, lint) e dependências
-├── server.ts                       # Backend Express + Vite dev middleware + Gemini Text/TTS + Asaas + Parents/Ref + Admin
-├── tsconfig.json                   # TypeScript (ES2022, ESNext, bundler, noEmit)
-├── vite.config.ts                  # Vite 8 + React + Tailwind v4 + VitePWA (injectManifest)
+├── .aistudio/                         # Metadados e artefatos internos do ambiente AI Studio
+│   └── artifacts/
+│       └── brain/
+│           └── d32a98c0-7642-4ea9-93fc-b7209c48cdcd/
+├── .env.example                       # Modelo de variáveis de ambiente (Gemini, Asaas, Firebase, Admin, Resend, App URL)
+├── .gitignore                         # Regras de exclusão Git
+├── ARQUITETURA_E_DOCUMENTACAO.md      # Documentação técnica principal na raiz
+├── bun.lock                           # Lockfile presente no ambiente
+├── firestore.rules                    # Regras do Firestore (acesso direto bloqueado; leitura/escrita apenas via Admin SDK no server.ts)
+├── index.html                         # HTML raiz (pt-BR, SEO, Open Graph, Twitter Card, JSON-LD Product+5 Offers e FAQPage)
+├── metadata.json                      # Metadados do app, permissões (câmera/microfone) e MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API
+├── package.json                       # Scripts (dev, start, build, preview, clean, lint) e dependências
+├── server.ts                          # Backend Express + Vite dev middleware + Gemini Text/TTS + Asaas + Firestore + Bank + Alerts + Keep-Alive
+├── tsconfig.json                      # Configuração TypeScript (ES2022, ESNext, bundler, noEmit)
+├── vite.config.ts                     # Vite 8 + React + Tailwind v4 + VitePWA (injectManifest)
 │
-├── public/                         # Assets estáticos
-│   ├── _redirects                  # Fallback SPA (/* -> /index.html 200)
-│   ├── apple-touch-icon.png        # Ícone 180x180 iOS
-│   ├── documentacao-projeto.md     # Cópia estática auxiliar de documentação
-│   ├── icon.svg                    # Ícone vetorial SVG
-│   ├── llms.txt                    # Resumo GEO/LLM (servido dinamicamente com APP_URL em /llms.txt)
-│   ├── manifest.json               # Manifesto PWA (standalone, portrait, pt-BR)
-│   ├── pwa-192x192.png             # Ícone PWA 192x192
-│   ├── pwa-512x512.png             # Ícone PWA 512x512
-│   ├── pwa-maskable-512x512.png    # Ícone PWA maskable 512x512
-│   ├── robots.txt                  # Fallback estático (sobrescrito dinamicamente pela rota /robots.txt em server.ts)
-│   ├── santa-avatar.png            # Avatar do Papai Noel (Home, Chamada Recebida, OG/Twitter e card PNG)
-│   ├── sitemap.xml                 # Sitemap XML (sobrescrito dinamicamente em /sitemap.xml)
+├── public/                            # Assets públicos estáticos e documentação publicada
+│   ├── _redirects                     # Regra de fallback SPA (/* -> /index.html 200)
+│   ├── apple-touch-icon.png           # Ícone 180x180 para iOS
+│   ├── documentacao-projeto.md        # Cópia sincronizada deste documento servida em /documentacao-projeto.md
+│   ├── icon.svg                       # Ícone vetorial SVG
+│   ├── llms.txt                       # Resumo GEO/LLM (sobrescrito dinamicamente com APP_URL em /llms.txt)
+│   ├── manifest.json                  # Manifesto PWA (standalone, portrait, pt-BR)
+│   ├── pwa-192x192.png                # Ícone PWA 192x192
+│   ├── pwa-512x512.png                # Ícone PWA 512x512
+│   ├── pwa-maskable-512x512.png       # Ícone PWA maskable 512x512
+│   ├── robots.txt                     # Fallback estático (sobrescrito dinamicamente em /robots.txt)
+│   ├── santa-avatar.png               # Avatar do Papai Noel (Home, Chamada Recebida, OG/Twitter e card PNG)
+│   ├── sitemap.xml                    # Sitemap XML (sobrescrito dinamicamente em /sitemap.xml)
 │   │
-│   ├── audio/
-│   │   └── bank/                   # Banco de áudios em disco (/audio/bank/ola_<slug>.wav|mp3 e clipes genéricos)
-│   │       └── README.md           # Instruções do diretório
+│   ├── audio/                         # Diretório de ativos de áudio
+│   │   └── bank/                      # Banco de áudios pré-gravados (120 nomes + 9 clipes genéricos = 129 WAVs)
+│   │       └── README.md              # Documentação de convenção de nomes, normalização 0.89 e regras de lookup
 │   │
-│   └── videos/                     # Os 4 vídeos MP4 da chamada e home (todos ativos em disco)
-│       ├── santa-hello.mp4         # Fase inicial de saudação (4,8 MB — até 3,5s)
-│       ├── santa-listening.mp4     # Vídeo de escuta (8,6 MB — também fundo da HomeScreen)
-│       ├── santa-talking.mp4       # Vídeo de fala (9,1 MB — loop com playbackRate = 1.05)
-│       └── santa-goodbye.mp4       # Vídeo de despedida (12 MB — ativado em T-6s ou T-3s)
+│   └── videos/                        # Os 4 vídeos MP4 da chamada e tela inicial
+│       ├── santa-hello.mp4            # Saudação inicial (pré-carregado com progresso no mount; loop até 6000ms)
+│       ├── santa-listening.mp4        # Vídeo de escuta (carregado sob demanda na chamada; fundo da HomeScreen)
+│       ├── santa-talking.mp4          # Vídeo de fala (carregado sob demanda; loop com self-crossfade de 300ms)
+│       └── santa-goodbye.mp4          # Vídeo de despedida (pré-carregado no mount; travado no farewell e congelado no último frame)
 │
-└── src/                            # Frontend React 19 + TypeScript + Tailwind v4
-    ├── App.tsx                     # Orquestrador de telas, rotas (/admin, /debug-call, /debug-tts), checkout gate e sessão de pais
-    ├── index.css                   # Tailwind CSS v4 (@import "tailwindcss";), animações e safe-area iOS
-    ├── main.tsx                    # Entrypoint React + registro PWA
-    ├── sw.js                       # Service Worker customizado (cache estático + pass-through de Range no iOS)
-    ├── types.ts                    # PlanId, PLANS (5 planos), CallConfig, AdminOverviewResponse, AudioBankFileItem, etc.
+└── src/                               # Frontend React 19 + TypeScript + Tailwind CSS v4
+    ├── App.tsx                        # Orquestrador de telas, rotas (/admin, /debug-call, /debug-tts), banner WebView, cameraUnavailable e sessão
+    ├── index.css                      # Tailwind CSS v4 (@import "tailwindcss";), animações e safe-area iOS
+    ├── main.tsx                       # Entrypoint React + registro PWA
+    ├── sw.js                          # Service Worker customizado (cache estático + pass-through de Range MP4 no iOS)
+    ├── types.ts                       # Tipos e constantes: PlanId, PLANS ("cerca de 15s/30s/60s"), PreparedCallMedia, PixCreateResponse, AsaasBuyer*
     │
-    ├── components/
-    │   ├── AdminScreen.tsx         # Painel /admin somente leitura (login ADMIN_TOKEN, 4 tabelas e Exportar CSV)
-    │   ├── AudioMagicScreen.tsx    # Tela do plano Áudio Mágico (player, download pacote áudio+PNG Canvas, WhatsApp, auto-retry 20s)
-    │   ├── DebugPanel.tsx          # Estúdio de Voz (4 prebuilt + Voice Design) e gerador "Banco de Vozes"
-    │   ├── HomeScreen.tsx          # Página inicial, Lista dos Bonzinhos, portão matemático dos pais e FAQ acessível
-    │   ├── IncomingCallScreen.tsx  # Tela de chamada recebida com toque Web Audio, vibração e Atender/Recusar
-    │   ├── OfflineIndicator.tsx    # Aviso de modo offline
-    │   ├── PWAInstallButton.tsx    # Instalação PWA (Android + guia iOS)
-    │   ├── ParentPanel.tsx         # Painel dos pais (5 planos, checkout Asaas, countdown CTA 10s, formulário e Link Mágico)
-    │   ├── SnowfallBackground.tsx  # Neve decorativa em CSS
-    │   └── VideoCallScreen.tsx     # Chamada de vídeo 9:16 (wall-clock, 3 atos, gate EMA+histerese, mic hold 10s, PIP)
+    ├── components/                    # Componentes de UI e telas da aplicação
+    │   ├── AdminScreen.tsx            # Painel /admin (login ADMIN_TOKEN, compradores Firestore, Asaas, pais, indicações, banco e CSV)
+    │   ├── AudioMagicScreen.tsx       # Tela Áudio Mágico (player, card PNG 1080x1350 com URL limpa/pílula ajustada, WhatsApp, auto-retry)
+    │   ├── DebugPanel.tsx             # Estúdio de Voz (4 prebuilt + Voice Design), grade de 120 nomes (GET /api/bank/names), extraNames e status
+    │   ├── HomeScreen.tsx             # Página inicial, Lista dos Bonzinhos, portão matemático dos pais e FAQ acessível
+    │   ├── IncomingCallScreen.tsx     # Tela de chamada recebida com toque Web Audio, vibração e Atender/Recusar
+    │   ├── OfflineIndicator.tsx       # Banner de aviso offline
+    │   ├── PWAInstallButton.tsx       # Botão e guia de instalação PWA (Android/iOS)
+    │   ├── ParentPanel.tsx            # Painel dos pais (5 planos, prévia de voz 5s do banco, Pix/Checkout Asaas, Modo Teste, Link Mágico)
+    │   ├── SnowfallBackground.tsx     # Efeito de neve decorativa em CSS
+    │   └── VideoCallScreen.tsx        # Chamada 9:16 (preload progressivo hello/goodbye, crossfade 700ms/300ms, sync durationMs, PiP gracioso, mic 40px)
     │
-    ├── hooks/
-    │   ├── useOnlineStatus.ts      # Hook de conectividade
-    │   └── usePWAInstall.ts        # Hook de instalação PWA
+    ├── hooks/                         # Hooks React customizados
+    │   ├── useOnlineStatus.ts         # Monitora estado online/offline do navegador
+    │   └── usePWAInstall.ts           # Gerencia evento beforeinstallprompt e guia iOS
     │
-    └── utils/
-        └── audioEngine.ts          # Motor AudioContext + DSP (HP/EQ/Compressor) + HTMLAudio fallback
+    └── utils/                         # Utilitários de áudio e processamento no cliente
+        └── audioEngine.ts             # Fila única AudioContext + durationMs real + DSP (HP/EQ/Compressor/WaveShaper -1 dBFS) + zero speechSynthesis
 ```
 
 ---
 
-## 3. Variáveis de Ambiente (`server.ts`)
+## 3. Variáveis de Ambiente (`server.ts` & `.env.example`)
 
 | Variável | Obrigatória | Descrição |
 | :--- | :--- | :--- |
 | `GEMINI_API_KEY` | Sim (ou `GEMINI_API_KEYS`) | Chave da API Gemini para texto, transcrição e TTS. |
-| `GEMINI_API_KEYS` | Opcional | Lista separada por vírgula para rotação round-robin entre chaves. |
+| `GEMINI_API_KEYS` | Opcional | Lista separada por vírgula para rotação round-robin entre chaves (com escalonamento nos 3 atos). |
 | `GEMINI_TTS_MODEL` | Opcional | Padrão `'gemini-3.8-flash-tts'`. Aceita `'gemini-3.8-flash-tts'` ou `'gemini-3.8-flash-lite-tts'`. |
 | `GEMINI_TTS_VOICE` | Opcional | Voz padrão `'Algenib'`. Aceita `'Algenib'`, `'Gacrux'`, `'Charon'`, `'Alnilam'` ou Voice Design ID (`/^voice_[A-Za-z0-9_-]+$/`). |
 | `CLOUDFLARE_GATEWAY_URL` | Opcional | URL base de AI Gateway para chamadas Gemini (SDK e REST `v1beta`). |
-| `APP_URL` | Recomendada | URL pública do serviço (usada em links de compartilhamento, `sitemap.xml`, `robots.txt`, `llms.txt` e meta tags). |
-| `SECRET` | Recomendada em prod | Segredo HMAC-SHA256 dos tokens de direito e cookie `santa_parent_session`. Se omitido, usa segredo efêmero por processo. |
-| `ADMIN_TOKEN` | Para `/admin` e Banco de Vozes | Token exigido no header `x-admin-token` para `/api/admin/overview`, `/api/admin/bank/list` e `/api/admin/bank/generate`. Sem ele configurado, essas rotas retornam `401`. |
-| `ASAAS_API_KEY` | Para confirmação API Asaas | Chave da API Asaas (`access_token`) usada em `/api/pay/confirm` e `/api/admin/overview`. |
-| `ASAAS_ENV` / `ASAAS_API_URL` | Opcional | `sandbox` usa `https://api-sandbox.asaas.com/v3`; padrão é `https://api.asaas.com/v3` (ou URL customizada via `ASAAS_API_URL`). |
-| `ASAAS_WEBHOOK_TOKEN` | Para webhook Asaas | Token/segredo para validar `asaas-access-token` ou assinatura HMAC `x-asaas-signature` em `POST /api/pay/asaas` (faz fallback para `SECRET` se omitido). |
-| `ASAAS_LINK_15S`, `ASAAS_LINK_30S`, `ASAAS_LINK_60S`, `ASAAS_LINK_FAMILIA`, `ASAAS_LINK_AUDIO` | Para checkout Asaas | URLs de checkout Asaas retornadas em `GET /api/pay/config`. |
-| `RESEND_API_KEY`, `OWNER_EMAIL`, `RESEND_FROM_EMAIL` | Opcional | Configuração do envio do digest diário de pais cadastrados via Resend. |
-| `PORT` / `NODE_ENV` | Runtime | Porta HTTP (padrão `3000`) e modo `production` vs dev. |
+| `APP_URL` / `VITE_APP_URL` | Recomendada | Domínio oficial (`https://noelchama.com.br`) usado em links, card PNG, `sitemap.xml`, `robots.txt` e `llms.txt`. |
+| `SECRET` | Recomendada em prod | Segredo HMAC-SHA256 dos tokens de direito e cookie `santa_parent_session`. |
+| `ADMIN_TOKEN` | Para `/admin`, Bank e Debug em prod | Token exigido via `x-admin-token` (ou `?debug=true&adminToken=...` no unlock) para rotas administrativas e Modo Teste fora de dev. |
+| `ASAAS_API_KEY` | Para Pix/Links/Confirmação Asaas | Chave da API Asaas (`access_token`) usada em `/api/pay/create-link`, `/api/pay/create-pix`, `/api/pay/status/:id`, `/api/pay/confirm` e `/api/admin/overview`. |
+| `ASAAS_ENV` / `ASAAS_API_URL` | Opcional | `'sandbox'` usa `https://api-sandbox.asaas.com/v3`; `'production'` usa `https://api.asaas.com/v3` (ou URL customizada). |
+| `ASAAS_WEBHOOK_TOKEN` | Para webhook Asaas | Token/segredo para validar `asaas-access-token` ou `x-asaas-signature` HMAC-SHA256 em `POST /api/pay/asaas`. |
+| `ASAAS_LINK_15S`, `ASAAS_LINK_30S`, `ASAAS_LINK_60S`, `ASAAS_LINK_FAMILIA`, `ASAAS_LINK_AUDIO` | Opcional (fallback) | URLs estáticas de checkout Asaas usadas quando links dinâmicos não são criados. |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | Para Firestore | JSON inline ou caminho para `service-account.json` usado pelo `firebase-admin` para persistir a coleção `asaas_buyers`. |
+| `RESEND_API_KEY`, `OWNER_EMAIL`, `RESEND_FROM_EMAIL` | Opcional | Envio de Links Mágicos, digest diário de pais e **alertas operacionais** (`tts-429`, `asaas-webhook`, `pix-create`, cooldown de 10 min). |
+| `PORT` / `NODE_ENV` | Runtime | Porta HTTP (padrão `3000`) e modo `production` vs `development`. |
 
 ---
 
-## 4. Pipeline de Voz, Áudio e Banco em Disco
+## 4. Pipeline de Voz, Áudio, Banco em Disco e DSP
 
 ### 4.1. Backend Gemini Text & TTS (`server.ts`)
-- **Geração de Texto e Transcrição**: usa `GEMINI_TEXT_MODEL = 'gemini-2.5-flash'` (`v1beta`, `thinkingConfig: { thinkingBudget: 0 }`) com `withKeyRotationRetry` e `withTimeoutRace`:
-  - Roteiro de saudação/bridge/despedida e áudio mágico: timeout `4500ms`.
-  - Resposta interativa (`/api/santa/reply`): timeout `2600ms`, máximo de 14 palavras, proibição de repetir a última fala do histórico e pool de 6 respostas de fallback sem repetição.
-  - Transcrição de áudio (`inlineData` quando Web Speech falha, ex. iOS Safari): timeout `4000ms`.
-- **TTS Neural (`synthesizeSantaVoice`)**:
-  - Modelo padrão para saudação, ponte, despedida, áudio mágico e geração em lote: **`gemini-3.8-flash-tts`**.
-  - Modelo para turnos interativos (`/api/santa/reply`): **`gemini-3.8-flash-lite-tts`** (menor latência e bucket de cota separado).
-  - Sanitização via `prepareSantaSpeechScript(text, 180)` (90 chars em despedidas; 160 chars em replies), removendo rótulos, colchetes, markdown e "Ho ho ho" escrito.
-  - Adiciona a tag inline `<chuckle> ` no `directedText` e envia `SANTA_STYLE` no campo `speechMetadata: { style }` por part:
-    - `SANTA_STYLE = 'Caloroso e acolhedor, ritmo lento e sem pressa, sorriso audível, ternura de avô, respiração calma.'`
-    - Se a versão/validação do SDK rejeitar `speechMetadata`, faz fallback automático para REST `v1beta` com `speech_metadata: { style }` por part (e fallback final sem `speech_metadata` mantendo `<chuckle>` para resiliência).
-  - **Conversão PCM -> WAV (`ensurePlayableAudio`)**: se o modelo retornar `audio/l16`, `audio/pcm` ou `audio/raw`, envolve automaticamente com cabeçalho RIFF WAV de 44 bytes (mono, 16-bit, sample rate extraído ou `24000 Hz`).
-  - **Cancelamento por desconexão (`createRequestAbortController`)**: escuta `req.on('close')`, `req.on('aborted')` e `res.on('close')` em `/api/santa/greeting`, `/api/santa/reply`, `/api/santa/audio` e `/api/admin/bank/generate` para abortar imediatamente chamadas TTS em andamento e economizar cota.
+- **Limites duros de texto por plano (`PLAN_CHAR_LIMITS`)** aplicados no prompt e por truncamento em palavra inteira (`prepareSantaSpeechScript`):
+  - `15s`: `greeting <= 90` chars (inclui `praise` e `advice`), `farewell <= 60` chars, sem `bridge`.
+  - `30s`: `greeting <= 110` chars, `bridge <= 80` chars (inclui `praise`/`advice`), `farewell <= 70` chars.
+  - `60s` / `familia`: `greeting <= 140` chars, `bridge <= 100` chars, `farewell <= 80` chars, `reply <= 160` chars.
+  - `audio`: `greeting <= 165` chars, `farewell <= 80` chars.
+- **Variação por chamada (`callCount`)**:
+  - `POST /api/santa/greeting` contabiliza `callCount` por `(parentId + childName)`, inclui `callCount` em todas as chaves de cache e no prompt do Gemini, rotaciona pools de fallback e o motivo de despedida (`duendes -> mamae -> renas -> carta`), desativa hit do banco estático quando `callCount > 1` e impede repetição contra os roteiros da chamada anterior.
+- **Escalonamento e Contingências sem Silêncio nem Erro 429**:
+  - Os 3 atos são sintetizados em paralelo com escalonamento de `400ms` entre si e rotação de chaves (`GEMINI_API_KEYS`).
+  - Se o TTS do `bridge` falhar ou atingir cota (`429`/`RESOURCE_EXHAUSTED`), utiliza `ponte_generica.wav` em disco ou síntese musical de `2000ms` (`generateGenericBridgeSynthWavBase64`).
+  - Se o TTS do `greeting` ou `farewell` falhar/`429`, faz fallback automático para o banco em disco (`ola_<slug>`, `ola_generico`, `despedida_<motivo>` ou `despedida_generica`) ou síntese WAV suave (`generateGenericBridgeSynthWavBase64`) — nunca interrompe a experiência da criança.
+  - Respostas genéricas de latência em conversas (`/api/santa/reply`) **não** são pré-geradas por chamada no `/api/santa/greeting`; em vez disso, o cliente consome diretamente `reply_fallback_1.wav` e `reply_fallback_2.wav` do banco em disco.
+- **Conversão PCM -> WAV (`ensurePlayableAudio`) & Normalização (`normalizeWavPeakBuffer`)**:
+  - Áudios `audio/l16`, `audio/pcm` e `audio/raw` recebem cabeçalho RIFF WAV 44 bytes (mono, 16-bit, `24000 Hz`).
+  - `normalizeWavPeakBuffer(wavBuffer, 0.89)` analisa chunks RIFF (`fmt ` + `data`) e ajusta o ganho de pico PCM 16-bit para `0.89` (`≈ -1 dBFS`).
+- **Cancelamento por desconexão (`createRequestAbortController`)**: aborta sínteses em andamento se o cliente fechar a requisição.
 
 ### 4.2. Banco de Vozes em Disco (`public/audio/bank/`)
-- `lookupDiskAudioBank(childName)` verifica em disco na ordem: `ola_<slug>.wav`, `<slug>.wav`, `ola_<slug>.mp3`, `<slug>.mp3` (`slug = normalizeAudioBankSlug(childName)`).
-- `TOP_NAMES` contém **120 nomes únicos** (60 meninos + 60 meninas baseados nos mais comuns no Brasil/IBGE, incluindo `Kauan`, `César` e `Agatha`, deduplicados por slug).
-- `POST /api/admin/bank/generate` (protegido por `x-admin-token`):
-  - Gera 6 clipes genéricos (`ola_generico.wav`, `ponte_generica.wav`, `despedida_mamae.wav`, `despedida_duendes.wav`, `despedida_renas.wav`, `despedida_carta.wav`) + `ola_<slug>.wav` para cada nome em `TOP_NAMES` (saudação simples **sem** elogio/conselho, ≤ 180 chars).
-  - Respeita `300ms` de intervalo entre sínteses (`abortableSleep`), confina gravação dentro de `public/audio/bank/` (`path.resolve` + `startsWith`), pula arquivos existentes válidos (> 500 bytes) a menos que `overwrite: true` seja enviado, e retorna `{ gerados, pulados, falhas, totalSolicitados, custoEstimadoBRL, files, failures }`.
-- Arquivos em `public/audio/bank/` são servidos diretamente em `/audio/bank` (tanto em dev quanto em produção via `express.static`).
+- `lookupDiskAudioBank(childName)` verifica na ordem: `ola_<slug>.wav`, `<slug>.wav`, `ola_<slug>.mp3`, `<slug>.mp3` (aplicado apenas quando `callCount === 1` e sem elogio/conselho).
+- `TOP_NAMES` contém **120 nomes únicos** (60 meninos + 60 meninas) + **9 clipes genéricos** = **129 arquivos WAV**:
+  - `ola_generico.wav`
+  - `ponte_generica.wav`
+  - `despedida_mamae.wav`, `despedida_duendes.wav`, `despedida_renas.wav`, `despedida_carta.wav`, `despedida_generica.wav`
+  - `reply_fallback_1.wav` (`"Ah, que legal! Me conta mais!"`) e `reply_fallback_2.wav` (`"Ho ho ho, entendi! E o que mais?"`)
+- `POST /api/admin/bank/generate` aceita também `extraNames` (nomes adicionais separados por vírgula além dos `TOP_NAMES`) e normaliza todos os WAVs gerados para pico **`0.89`** antes de salvar em disco.
+- `GET /api/bank/names` expõe a lista de 120 nomes com status `exists` para alimentar a grade clicável no `DebugPanel.tsx`.
 
 ### 4.3. Motor de Áudio no Navegador (`src/utils/audioEngine.ts`)
-- **Desbloqueio iOS/Android**: `unlockAudioContext()` deve ser chamado sincronamente no clique de **Atender** (`IncomingCallScreen` -> `App.tsx`), retomando `AudioContext` e tocando buffer silencioso de 1 sample.
-- **Grafo DSP no `AudioContext`** (para `audioBase64` decodificado via `decodeAudioData`):
+- **Fila única e anti-sobreposição**: somente um áudio do Papai Noel toca por vez; transições urgentes aplicam `stopSantaAudioWithFade(250)` (`250ms`–`300ms` de fade-out) e respostas consecutivas aguardam o `ended` da fala anterior.
+- **Exposição de `durationMs` decodificado**: `playSantaAudio()` retorna `{ usedFallback, durationMs }` e repassa `durationMs` no callback `onStart({ durationMs })`, permitindo à `VideoCallScreen` agendar Ato 2 e Ato 3 sobre o tempo real de reprodução.
+- **Zero voz robótica do navegador**: `window.speechSynthesis` foi completamente removido do motor; em último caso offline sem banco em disco, o cliente gera um toque natalino WAV suave (`buildSoftChimeWavBase64`).
+- **Desbloqueio iOS/Android**: `unlockAudioContext()` é chamado sincronamente no clique de **Atender**.
+- **Grafo DSP no `AudioContext`**:
   ```text
   AudioBufferSourceNode
     -> highpass (80 Hz)
@@ -150,92 +186,106 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
     -> lowpass (15500 Hz)
     -> AnalyserNode (fftSize=256, banda vocal 300Hz–3400Hz)
     -> DynamicsCompressorNode (threshold=-18, knee=20, ratio=4, attack=4ms, release=180ms)
+    -> WaveShaperNode (curva tanh, oversample='4x', true-peak <= -1 dBFS / ~0.89125)
     -> dryGain (1.0)
     -> ctx.destination
   ```
-- **Fallback secundário**: `playWithHtmlAudioElement` usando `data:` URI com `AnalyserNode` na mesma banda vocal `300Hz–3400Hz` (`computeSpeechBandVolume`).
-- **Política sem voz robótica na chamada/áudio mágico**: `VideoCallScreen` e `AudioMagicScreen` passam `disableBrowserFallback: true` e `useBrowserFallback: false`, evitando acionar `window.speechSynthesis`.
+- **Fallback HTMLAudio**: `playWithHtmlAudioElement` usando `data:` URI (e leitura de `audio.duration * 1000`) com medição de banda vocal e compatibilidade estrita iOS/Android.
 
 ---
 
-## 5. Planos, Máquina de Estados de Chamada e Sincronia de Vídeo
+## 5. Planos, Máquina de Estados de Chamada e Sincronia Visual
 
 ### 5.1. Planos Ativos (`src/types.ts`)
-| `planId` | Título | Preço | Duração (`durationSeconds`) | Interativo | Gatilho Ato 2 (`bridge`) | Gatilho Ato 3 (`farewell`) |
+| `planId` | Título | Preço | Rótulo de Duração | Interativo | Gatilho Ato 2 (`bridge`) | Gatilho Ato 3 (`farewell`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `'audio'` | Áudio Mágico (`ISCA`) | R$ 4,90 | `0s` (só áudio) | `false` | — | — |
-| `'15s'` | Chamada Rápida | R$ 9,90 | `15s` | `false` | Não possui | **`T-3s`** |
-| `'30s'` | Chamada Especial | R$ 19,90 | `30s` | `false` | ~40% decorrido (`12s`) | **`T-6s`** |
-| `'60s'` | Conversa Mágica | R$ 29,90 | `60s` | `true` | `T-20s` (se 0 turnos) | **`T-6s`** |
-| `'familia'` | Passe Família Ilimitado | R$ 39,90 | `60s` | `true` | `T-20s` (se 0 turnos) | **`T-6s`** |
+| `'audio'` | Áudio Mágico (`SÓ ÁUDIO · SEM CHAMADA`) | R$ 4,90 | `0s` | `false` | — | — |
+| `'15s'` | Chamada Rápida | R$ 9,90 | `cerca de 15s` | `false` | Não possui | `max(T-3s, fimAto1 + 300ms)` |
+| `'30s'` | Chamada Especial | R$ 19,90 | `cerca de 30s` | `false` | `max(12s, fimAto1 + 300ms)` | `max(T-6s, fimAto2 + 300ms)` |
+| `'60s'` | Conversa Mágica | R$ 29,90 | `cerca de 60s` | `true` | `max(T-20s, fimAto1 + 300ms)` | `max(T-6s, fimAto2 + 300ms)` |
+| `'familia'` | Passe Família Ilimitado | R$ 39,90 | `Cerca de 60s por chamada` | `true` | `max(T-20s, fimAto1 + 300ms)` | `max(T-6s, fimAto2 + 300ms)` |
 
-### 5.2. Fluxo Temporal da Chamada (`VideoCallScreen.tsx`)
-1. **Cronômetro Wall-Clock**: inicia imediatamente ao atender (`isCallActive = true`) via `Date.now()`, evitando dessincronização por throttling de timers.
-2. **Ato 1 (`waiting-greeting` -> `hello` -> `conversation`)**:
-   - `greetingText`, `bridgeText` (quando aplicável) e `farewellText` + seus respectivos áudios são gerados em paralelo em `POST /api/santa/greeting` durante o countdown de 10s (ou ao abrir link direto).
-   - Se `preparedMedia` atrasar > `4000ms` ou falhar, tenta clipes estáticos `/audio/bank/ola_<slug>.wav|.mp3` e `/audio/bank/ola_generico.mp3|.wav`. Se nenhum existir, pausa o cronômetro, exibe card de erro com botão **"Tentar novamente"** e executa auto-retry em background após `15s`.
-   - Ao iniciar a reprodução do Ato 1, `beginHelloPhase()` exibe `/videos/santa-hello.mp4` por `3500ms` (com fallback automático para `talking` se o vídeo falhar) e depois passa para `'conversation'`.
-3. **Sincronia Labial com Histerese + Hold (`syncConversationVideoByVolume`)**:
-   - Calcula média móvel exponencial na banda `300Hz–3400Hz`: `EMA = EMA * 0.7 + vol * 0.3`.
-   - Entra em `'talking'` se `EMA > 0.08`; só volta a `'listening'` se `EMA < 0.03` **e** o último pico `> 0.08` ocorreu há mais de **`400ms`**, com transição de opacidade CSS de `500ms`.
-   - O badge **"Papai Noel falando..."** é controlado pelo estado `isAudioPlaying` (`onStart`/`onEnd` do áudio), independente do gate visual da boca.
-4. **Interatividade (`60s` / `familia`) e Microfone**:
-   - Após cada fala do Papai Noel, agenda `SpeechRecognition` (`pt-BR`) automático e libera o botão **"Segurar para Falar"** (teto máximo de `10s` com auto-envio automático via `MIC_HOLD_MAX_MS`, usando Web Speech API com fallback `MediaRecorder` -> `POST /api/santa/reply`).
-   - Possui trava de corrida para ignorar respostas atrasadas caso a chamada já tenha entrado em `'farewell'` ou `'ending'`.
-5. **Ato 2 (`bridge`) & Ato 3 (`farewell`)**:
-   - Ato 2 toca o áudio pré-carregado da ponte (ou `/audio/bank/ponte_generica.wav|.mp3` em fallback) no tempo previsto do plano.
-   - Em `T-3s` (`15s`) ou `T-6s` (demais planos), entra em `'farewell'`, oculta o cronômetro exibindo **"Feliz Natal!"**, aborta microfone/requests pendentes, troca para `/videos/santa-goodbye.mp4` e toca imediatamente o `farewellAudioBase64` já pré-carregado (com fallback `/api/santa/farewell` -> `/audio/bank/despedida_generica.wav|.mp3` -> silêncio com badge + timeout de 2,5s).
-   - Ao zerar (`remainingSeconds === 0`), aguarda o fim do áudio de despedida (com timeout de segurança de `7000ms`) e encerra limpando streams, timers e áudio.
-6. **PIP Local (Câmera da Criança)**:
-   - Monitora `onPlaying`, `onWaiting`, `onEnded` e eventos `ended`/`mute`/`unmute` do `MediaStreamTrack`. Exibe placeholder **"Câmera desligada"** se a faixa morrer/silenciar e solicita novo stream ao reativar.
+### 5.2. Fluxo da Chamada (`VideoCallScreen.tsx`)
+1. **Pré-carregamento Progressivo & Crossfade Dual-Buffer (`700ms` / `300ms`)**:
+   - No mount, executa download progressivo (`ReadableStream` + barra visual `0–100%`) para `santa-hello.mp4` e `santa-goodbye.mp4`; `santa-talking.mp4` e `santa-listening.mp4` são carregados sob demanda ao serem ativados.
+   - Dois `<video>` (`videoA` e `videoB`) sobrepostos alternam estados com `transition: opacity 700ms ease-in-out, transform 700ms ease-in-out` (`scale(1.03)` -> `scale(1)` com `filter: brightness(1.02)`).
+   - No loop contínuo de um mesmo clipe (`onTimeUpdate` próximo a `duration - 0.34s`), realiza **self-crossfade de `300ms`** trocando `A <-> B` a partir de `currentTime = 0`.
+2. **Ato 1 (`hello` -> `conversation`)**:
+   - Áudio do Ato 1 inicia apenas após o `play()` do vídeo `santa-hello.mp4`.
+   - O clipe `santa-hello.mp4` permanece em loop enquanto o greeting toca, com **teto de `6000ms`** (ou encerra antes junto com o `onEnd` do greeting), passando suavemente para `talking`/`listening`.
+3. **Sincronia Labial com Histerese**:
+   - Banda `300Hz–3400Hz` com `EMA = EMA * 0.7 + vol * 0.3`; entra em `'talking'` com `EMA > 0.08` e volta para `'listening'` apenas com `EMA < 0.03` após `400ms` do último pico.
+4. **Interatividade (`60s` / `familia`)**:
+   - Escuta automática com pill `"Ouvindo..."` e medidor de 4 barras.
+   - Se `SpeechRecognition` não retornar em `6s`, exibe `"Fale pertinho do celular"` e reinicia uma vez.
+   - Botão circular compacto de **`40×40px`** no canto inferior direito para fallback segurar-para-falar (planos `15s`/`30s` não exibem nenhum botão de microfone).
+   - Se `/api/santa/reply` ultrapassar `2600ms`, toca imediatamente `reply_fallback_1.wav` ou `reply_fallback_2.wav` do banco em disco (com contingência `resposta_generica` / `ponte_generica` / chime WAV) e executa retry silencioso em segundo plano.
+5. **Despedida (`farewell`) & Congelamento**:
+   - Ao entrar em `'farewell'` (`max(T-3s / T-6s, fimAto2 + 300ms)`), aplica fade-out de `250ms` em qualquer áudio ativo, trava o vídeo em `santa-goodbye.mp4`, oculta `"Ouvindo..."` e botão de microfone, busca fallback em disco (`despedida_<motivo>` ou `despedida_generica`) se necessário, e exibe `"Feliz Natal!"` apenas ao terminar o áudio de despedida.
+   - No `onEnd` do áudio de despedida, pausa o vídeo no último frame (`freezeFarewellLastFrame` via `video.pause()`) antes de concluir a chamada.
+6. **PiP Local Gracioso & WebView**:
+   - Skeleton animado (`animate-pulse`) até `onLoadedData` (`pipReady`) com timeout de segurança de `3000ms` e monitoramento de faixa `MediaStreamTrack`.
+   - Se `cameraUnavailable` for `true` (permissão negada ou ausência de câmera), o PiP é ocultado graciosamente sem bloquear a ligação.
 
 ---
 
-## 6. Segurança, Pagamentos, Rotas de API e Painéis
+## 6. Segurança, Pagamentos, Firestore, Rotas e Hardening
 
-### 6.1. Segurança e Validações (`server.ts`)
-- **Validação de campos (`validateParentFields`)**: `childName` ≤ 60 chars, `praise` ≤ 120 chars, `advice` ≤ 120 chars; bloqueio de termos ofensivos (`INSULT_REGEXES`) e padrões de prompt injection (`INSTRUCTION_PATTERNS`).
-- **Rate Limiting & Payload Caps**: `6 req/min` por IP em `/api/santa/reply` e `/api/santa/audio`; parser JSON limitado a `2mb` nessas duas rotas e `1mb` em `/api/pay/asaas`.
-- **Autorização por Token HMAC (`verifyEntitlementToken`)**: todas as rotas de geração (`/api/santa/greeting`, `/api/santa/farewell`, `/api/santa/reply`, `/api/santa/audio`, `/api/parent/magic-link`) exigem token válido compatível com o plano solicitado; caso contrário retornam HTTP `402`.
-- **Proteção Admin (`requireAdminToken`)**: compara `x-admin-token` com `process.env.ADMIN_TOKEN` via `crypto.timingSafeEqual` (retorna `401` se ausente, inválido ou se `ADMIN_TOKEN` não estiver definido). No frontend (`AdminScreen.tsx`), o token nunca é gravado em `localStorage` e o parâmetro `?token=` é removido da URL após autenticação.
+### 6.1. Segurança e Firestore (`server.ts` & `firestore.rules`)
+- **Firestore (`asaas_buyers`)**: `firestore.rules` bloqueia leitura/escrita direta no cliente (`allow read, write: if false;`). Toda persistência acontece no backend via `firebase-admin` (com fallback automático para `asaasBuyersFallbackMap` em memória).
+- **Validação (`validateParentFields`)**: `childName <= 60`, `praise <= 120`, `advice <= 120`, bloqueio de ofensas e prompt injection.
+- **Tokens HMAC-SHA256 (`verifyEntitlementToken`)** & **Cookie `santa_parent_session`** (`HttpOnly`, `SameSite=None`, `Partitioned`).
+- **Proteção Admin (`requireAdminToken`)**: comparação com `crypto.timingSafeEqual` via `x-admin-token` (armazenado apenas em `sessionStorage` no cliente).
+- **Hardening Operacional**:
+  - Limitadores de taxa por IP: `checkPayPixRateLimit` (`10 req/min`), `checkPayLinkRateLimit` (`12 req/min`), além de `checkReplyRateLimit` e `checkAudioRateLimit`.
+  - Keep-alive automático a cada `4 minutos` (`fetch('http://127.0.0.1:${PORT}/api/health')` com `.unref()`).
+  - `sendOperationalAlertViaResend`: envia alerta por e-mail para `OWNER_EMAIL` em falhas críticas de `tts-429`, `asaas-webhook` e `pix-create` (com cooldown de `10 minutos` por categoria).
 
 ### 6.2. Mapa Completo de Rotas Backend (`server.ts`)
-| Método & Rota | Auth | Função |
+| Método & Rota | Auth / Limite | Função |
 | :--- | :--- | :--- |
-| `GET /api/health` | Pública | Status das chaves Gemini, modelo/voz padrão ativos. |
+| `GET /api/health` | Pública | Status das chaves Gemini (`keysConfigured`), `firestoreConnected`, **`ttsCallsToday`** e modelo/voz padrão ativos. |
 | `GET /api/pay/config` | Pública | Retorna `appUrl` resolvido e URLs Asaas por plano. |
 | `POST /api/pay/validate-token` | Token HMAC | Valida token de Link Mágico (`/?chamada=...`) ou Áudio (`/?audio=...`). |
-| `POST /api/pay/confirm` | Pública (`paymentId`) | Confirma pagamento na API Asaas (`/payments/:id`) e/ou registro de webhook e emite token HMAC. |
-| `POST /api/pay/asaas` | Webhook Asaas | Valida `asaas-access-token` ou `x-asaas-signature` HMAC-SHA256, registra pagamento e conta conversão `?ref=`. |
-| `POST /api/parents/register` | Token HMAC | Cadastra responsável em memória, define cookie assinado `santa_parent_session` e enfileira digest. |
-| `GET /api/parents/me` | Cookie `santa_parent_session` | Retorna perfil, indicações, créditos disponíveis e magias salvas. |
+| `POST /api/pay/create-link` | Pública + Rate limit (`12/min`) | Cria Payment Link dinâmico na API Asaas (`/v3/paymentLinks`) ou retorna fallback. |
+| `POST /api/pay/create-pix` | Pública + Rate limit (`10/min`) | Cria cobrança Pix transparente na API Asaas (`/v3/payments` + QR Code), registra em `asaas_buyers` e alerta Resend em falha. |
+| `GET /api/pay/status/:paymentId` | Pública | Consulta status de pagamento (Firestore/memória + API Asaas) e emite token/magicLink quando pago. |
+| `POST /api/pay/confirm` | Pública (`paymentId`) | Confirma pagamento na API Asaas e/ou webhook, atualiza `asaas_buyers` e emite token HMAC. |
+| `POST /api/pay/asaas` | Webhook Asaas | Valida `asaas-access-token` ou `x-asaas-signature`, registra pagamento, atualiza Firestore, conta `?ref=` e alerta Resend em falha. |
+| `POST /api/parents/register` | Token HMAC | Cadastra responsável, define cookie `santa_parent_session` e enfileira digest. |
+| `GET /api/parents/me` | Cookie `santa_parent_session` | Retorna perfil, indicações, créditos e magias salvas. |
 | `POST /api/parents/save-magic` | Cookie + Token HMAC | Salva histórico de magia gerada no perfil do responsável. |
-| `POST /api/parents/redeem-credit` | Cookie `santa_parent_session` | Consome 1 crédito acumulado (a cada 5 indicações pagas) e emite token de chamada `60s`. |
-| `POST /api/santa/greeting` | Token HMAC | Gera e sintetiza em paralelo os 3 atos (`greeting`, `bridge`, `farewell`) com caches. |
-| `POST /api/santa/farewell` | Token HMAC | Fallback sob demanda para áudio de despedida. |
+| `POST /api/parents/redeem-credit` | Cookie `santa_parent_session` | Consome 1 crédito (5 indicações pagas) e emite token `60s`. |
+| `POST /api/santa/greeting` | Token HMAC | Gera 3 atos escalonados (`400ms`), com rotação por `callCount`, anti-repetição e fallback automático para disco/chime em `429`. |
+| `POST /api/santa/farewell` | Token HMAC | Fallback sob demanda para áudio de despedida (inclui contingência `429`). |
 | `POST /api/santa/reply` | Token HMAC + Rate limit | Stream NDJSON de transcrição + resposta curta + áudio `gemini-3.8-flash-lite-tts`. |
-| `POST /api/santa/audio` | Token HMAC (`audio`) + Rate limit | Gera Áudio Mágico personalizado (`<= 180` chars) e `shareUrl`. |
-| `POST /api/parent/magic-link` | Token HMAC | Gera Link Mágico `/?chamada=...&token=...` com opcional `&ref=...`. |
+| `POST /api/santa/audio` | Token HMAC (`audio`) + Rate limit | Gera Áudio Mágico personalizado (`<= 165` chars) e `shareUrl`. |
+| `POST /api/parent/magic-link` | Token HMAC | Gera Link Mágico `/?chamada=...&token=...` com `&ref=...`. |
+| `GET /api/bank/names` | Pública | Retorna os 120 nomes de `TOP_NAMES`, disponibilidade `.wav`/`.mp3` em disco e contagem dos 9 clipes genéricos. |
+| `GET /api/debug/status` | Pública / `x-admin-token` | Informa status do Modo Debug e (quando autenticado) variáveis de ambiente ausentes. |
+| `POST /api/debug/unlock-all-plans` | `x-admin-token` / `?debug=true&adminToken=...` | Emite token HMAC de teste (`familia`, 1h) para pular checkout em qualquer domínio. |
 | `GET /api/debug/tts`, `POST /api/debug/tts` | Dev / Debug | Testa banco em disco, cache e síntese Gemini TTS (`Algenib`, `Gacrux`, `Charon`, `Alnilam` ou `voice_*`). |
 | `POST /api/admin/send-digest` | `Authorization: Bearer <SECRET>` | Dispara imediatamente o digest pendente via Resend. |
 | `GET /api/admin/bank/list` | `x-admin-token` | Lista arquivos `.wav`/`.mp3` em `public/audio/bank/`. |
-| `POST /api/admin/bank/generate` | `x-admin-token` | Pré-gera em lote os 6 clipes genéricos + 120 nomes (`TOP_NAMES`) em `public/audio/bank/*.wav`. |
-| `GET /api/admin/overview` | `x-admin-token` | Retorna pagamentos (Asaas + locais), pais cadastrados, indicações/créditos e arquivos do bank. |
-| `GET /robots.txt`, `/sitemap.xml`, `/llms.txt` | Pública | Servem diretivas SEO/GEO aplicando `APP_URL` dinamicamente. |
+| `POST /api/admin/bank/generate` | `x-admin-token` | Pré-gera os **9 clipes genéricos + 120 nomes (`TOP_NAMES`) + `extraNames`** em `public/audio/bank/*.wav` normalizados em `0.89`. |
+| `GET /api/admin/overview` | `x-admin-token` | Retorna pagamentos, pais, indicações/créditos e arquivos do banco. |
+| `GET /api/admin/buyers` | `x-admin-token` | Lista compradores persistidos no Firestore (`asaas_buyers`) ou fallback em memória. |
+| `GET /api/admin/buyers/:paymentId` | `x-admin-token` | Detalha comprador, submissão da criança e status do grant de chamada. |
+| `GET /robots.txt`, `/sitemap.xml`, `/llms.txt` | Pública | Diretivas SEO/GEO aplicando `APP_URL` dinamicamente. |
 
 ### 6.3. Rotas Especiais de Frontend (`src/App.tsx`)
-- `/`: Fluxo principal (`HomeScreen`, `ParentPanel`, `AudioMagicScreen`, `VideoCallScreen`, `IncomingCallScreen`, `MyMagics`), além de links `?chamada=...`, `?audio=...`, `?ref=...` e retorno de pagamento `?pagamento=ok&id=...`.
-- `/admin` (ou `/admin?token=...`): Renderiza `AdminScreen.tsx` com 4 tabelas somente leitura e botão **Exportar CSV** (com sanitização anti-CSV injection).
-- `/debug-call`: Abre `VideoCallScreen` diretamente para diagnóstico visual/áudio local.
-- `/debug-tts`: Mini tela de diagnóstico rápido de Audio Bank vs TTS por nome.
-- Painel `DebugPanel.tsx` (engrenagem no topo da Home): Simulador completo de Voz/Roteiro + seção **Banco de Vozes** (com campo `ADMIN_TOKEN`, lista de arquivos, botão **Gerar banco (dev)**, cálculo de custo estimado e link direto ao faturamento Google Cloud `console.cloud.google.com/billing`).
+- `/`: Fluxo principal (`HomeScreen`, `ParentPanel`, `AudioMagicScreen`, `VideoCallScreen`, `IncomingCallScreen`, `MyMagics`), links `?chamada=...`, `?audio=...`, `?ref=...`, detecção de WebView com botão copiar link, e retorno `?pagamento=ok&id=...`.
+- `/admin` (ou `/admin?token=...`): Renderiza `AdminScreen.tsx` com tabelas operacionais (incluindo Compradores Firestore `asaas_buyers`) e botão **Exportar CSV** sanitizado.
+- `/debug-call`: Abre `VideoCallScreen` diretamente para diagnóstico local.
+- `/debug-tts`: Diagnóstico rápido de Audio Bank vs TTS por nome.
+- `DebugPanel.tsx` (engrenagem na Home): Simulador de Voz/Roteiro, grade interativa dos 120 nomes (`GET /api/bank/names`), campo `extraNames`, campo `ADMIN_TOKEN` (salvo em `sessionStorage`) e gerenciador do **Banco de Vozes (129 WAVs)**.
 
 ---
 
 ## 7. Stack e Comandos (`package.json`)
 
 - **Frontend**: `react` (`^19.0.1`), `react-dom` (`^19.0.1`), `tailwindcss` (`^4.3.3`), `@tailwindcss/vite` (`^4.3.3`), `lucide-react` (`^0.546.0`), `motion` (`^12.23.24`), `wawa-lipsync` (`^0.0.2`).
-- **Backend**: `express` (`^4.21.2`), `@google/genai` (`^3.6.1`), `dotenv` (`^17.2.3`).
+- **Backend**: `express` (`^4.21.2`), `@google/genai` (`^3.6.1`), `firebase-admin` (`^14.5.1`), `dotenv` (`^17.2.3`).
 - **Build / Tooling**: `vite` (`^8.3.0`), `@vitejs/plugin-react` (`^6.1.1`), `vite-plugin-pwa` (`^2.0.0`), `@happyalienai/vite-plugin-llm-spider` (`^0.3.0`), `tsx` (`^4.21.0`), `typescript` (`^7.0.2`).
 - **Scripts**:
   - `npm run dev` (`tsx server.ts`)

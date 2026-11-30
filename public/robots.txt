@@ -16,4 +16,4 @@ Allow: /
 User-agent: ClaudeBot
 Allow: /
 
-Sitemap: https://chamada-papai-noel.onrender.com/sitemap.xml
+Sitemap: https://noelchama.com.br/sitemap.xml

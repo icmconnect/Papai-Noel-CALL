@@ -18,6 +18,7 @@ import {PWAInstallButton} from './PWAInstallButton';
 interface HomeScreenProps {
   config: CallConfig;
   hasCustomConfig: boolean;
+  showDebugButton?: boolean;
   onUnlockParent: () => void;
   onOpenDebugPanel: () => void;
   onStartPreparedCall: () => void;
@@ -47,6 +48,7 @@ function createMathChallenge(): MathChallenge {
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   config,
   hasCustomConfig,
+  showDebugButton = true,
   onUnlockParent,
   onOpenDebugPanel,
   onStartPreparedCall,
@@ -141,15 +143,17 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
         <div className="shrink-0 flex items-center gap-2.5">
           <PWAInstallButton />
-          <button
-            type="button"
-            onClick={onOpenDebugPanel}
-            aria-label="Abrir painel de diagnóstico de voz"
-            title="Testar Voz do Papai Noel (Debug)"
-            className="w-10 h-10 rounded-xl border border-[#D4AF37]/30 bg-[#13151C]/85 backdrop-blur-md text-[#D4AF37] hover:text-[#F5D97E] hover:border-[#D4AF37] hover:bg-[#1B1E28] flex items-center justify-center transition-colors cursor-pointer shadow-md"
-          >
-            <Settings className="w-4 h-4" aria-hidden="true" />
-          </button>
+          {showDebugButton && (
+            <button
+              type="button"
+              onClick={onOpenDebugPanel}
+              aria-label="Abrir painel de diagnóstico de voz"
+              title="Testar Voz do Papai Noel (Debug)"
+              className="w-10 h-10 rounded-xl border border-[#D4AF37]/30 bg-[#13151C]/85 backdrop-blur-md text-[#D4AF37] hover:text-[#F5D97E] hover:border-[#D4AF37] hover:bg-[#1B1E28] flex items-center justify-center transition-colors cursor-pointer shadow-md"
+            >
+              <Settings className="w-4 h-4" aria-hidden="true" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -207,7 +211,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-[#9CA3AF]">Plano selecionado</span>
                       <span className="font-medium text-[#F5D97E] tabular-nums">
-                        {selectedPlan.title} ({selectedPlan.durationSeconds}s)
+                        {selectedPlan.title} (cerca de {selectedPlan.durationSeconds}s)
                       </span>
                     </div>
                   </>

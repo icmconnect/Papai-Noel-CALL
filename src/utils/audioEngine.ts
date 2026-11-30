@@ -2,15 +2,72 @@
 
 let sharedAudioCtx: AudioContext | null = null;
 let activeSourceNode: AudioBufferSourceNode | null = null;
+let activeDryGain: GainNode | null = null;
 let activeNodeCleanup: (() => void) | null = null;
 let activeHtmlAudio: HTMLAudioElement | null = null;
 let activeTimerId: number | null = null;
+let activeFadeTimerId: number | null = null;
 let activeAnimFrameId: number | null = null;
 let ringtoneTimer: number | null = null;
 let activePlaybackGeneration = 0;
+let activeQueueAbortGeneration = 0;
+let latestDispatchSeq = 0;
+let activeEndPromise: Promise<void> | null = null;
+let activeEndResolver: (() => void) | null = null;
+
+const TRUE_PEAK_MINUS_1DBFS = Math.pow(10, -1 / 20); // ~0.89125 (-1 dBFS)
+let cachedSoftClipCurve: Float32Array<ArrayBuffer> | null = null;
+
+function getSoftClipTanhCurve(): Float32Array<ArrayBuffer> {
+  if (cachedSoftClipCurve) return cachedSoftClipCurve;
+  const samples = 4096;
+  const buffer = new ArrayBuffer(samples * 4);
+  const curve = new Float32Array(buffer);
+  const limit = TRUE_PEAK_MINUS_1DBFS;
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / (samples - 1) - 1;
+    curve[i] = limit * Math.tanh(x / limit);
+  }
+  cachedSoftClipCurve = curve;
+  return curve;
+}
+
+function resolveActiveEndPromise(): void {
+  if (activeEndResolver) {
+    const resolve = activeEndResolver;
+    activeEndResolver = null;
+    activeEndPromise = null;
+    resolve();
+  }
+}
+
+function createActiveEndPromise(): () => void {
+  resolveActiveEndPromise();
+  let settled = false;
+  activeEndPromise = new Promise<void>((resolve) => {
+    activeEndResolver = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+  });
+  return () => {
+    resolveActiveEndPromise();
+  };
+}
+
+export function isSantaAudioPlaying(): boolean {
+  return Boolean(activeSourceNode || activeHtmlAudio || activeTimerId !== null);
+}
+
+export async function waitForCurrentSantaAudioEnd(): Promise<void> {
+  if (!activeEndPromise) return;
+  await activeEndPromise;
+}
 
 export interface PlaySantaAudioResult {
-  playedSource: 'audiocontext' | 'htmlaudio' | 'browser' | 'none';
+  playedSource: 'audiocontext' | 'htmlaudio' | 'none';
+  durationMs?: number;
   error?: string;
 }
 
@@ -140,6 +197,12 @@ export function playMagicBellsSound(): void {
 
 export function stopCurrentSantaVoice(): void {
   activePlaybackGeneration += 1;
+  activeQueueAbortGeneration += 1;
+
+  if (activeFadeTimerId !== null) {
+    window.clearInterval(activeFadeTimerId);
+    activeFadeTimerId = null;
+  }
 
   if (activeAnimFrameId !== null) {
     window.cancelAnimationFrame(activeAnimFrameId);
@@ -160,6 +223,8 @@ export function stopCurrentSantaVoice(): void {
     }
     activeSourceNode = null;
   }
+
+  activeDryGain = null;
 
   if (activeNodeCleanup) {
     try {
@@ -182,13 +247,78 @@ export function stopCurrentSantaVoice(): void {
     activeHtmlAudio = null;
   }
 
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // Ignore speechSynthesis cancel errors
-    }
+  resolveActiveEndPromise();
+}
+
+export async function stopSantaAudioWithFade(fadeMs = 250): Promise<void> {
+  // Always cancel any pending queued items waiting behind the current audio
+  activeQueueAbortGeneration += 1;
+
+  const hasActive = Boolean(activeSourceNode || activeHtmlAudio || activeTimerId !== null);
+  if (!hasActive || fadeMs <= 0) {
+    stopCurrentSantaVoice();
+    return;
   }
+
+  if (activeFadeTimerId !== null) {
+    window.clearInterval(activeFadeTimerId);
+    activeFadeTimerId = null;
+  }
+
+  const targetGen = activePlaybackGeneration;
+
+  if (activeDryGain && sharedAudioCtx && sharedAudioCtx.state === 'running') {
+    try {
+      const now = sharedAudioCtx.currentTime;
+      activeDryGain.gain.cancelScheduledValues(now);
+      activeDryGain.gain.setValueAtTime(Math.max(0.0001, activeDryGain.gain.value), now);
+      activeDryGain.gain.linearRampToValueAtTime(0.0001, now + fadeMs / 1000);
+    } catch {
+      // Fallback to immediate stop below
+    }
+    await new Promise<void>((resolve) => window.setTimeout(resolve, fadeMs));
+    if (activePlaybackGeneration === targetGen) {
+      stopCurrentSantaVoice();
+    }
+    return;
+  }
+
+  if (activeHtmlAudio) {
+    const htmlEl = activeHtmlAudio;
+    const startVol = htmlEl.volume || 1;
+    const steps = Math.max(4, Math.round(fadeMs / 25));
+    const stepMs = fadeMs / steps;
+    let currentStep = 0;
+
+    await new Promise<void>((resolve) => {
+      activeFadeTimerId = window.setInterval(() => {
+        currentStep += 1;
+        if (
+          activePlaybackGeneration !== targetGen ||
+          activeHtmlAudio !== htmlEl ||
+          currentStep >= steps
+        ) {
+          if (activeFadeTimerId !== null) {
+            window.clearInterval(activeFadeTimerId);
+            activeFadeTimerId = null;
+          }
+          resolve();
+          return;
+        }
+        try {
+          htmlEl.volume = Math.max(0, startVol * (1 - currentStep / steps));
+        } catch {
+          // Ignore volume lock (e.g., iOS read-only volume)
+        }
+      }, stepMs);
+    });
+    if (activePlaybackGeneration === targetGen) {
+      stopCurrentSantaVoice();
+    }
+    return;
+  }
+
+  stopCurrentSantaVoice();
 }
 
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
@@ -255,82 +385,6 @@ function wrapL16PcmToWav(
   return {buffer: wavBuffer, mimeType: 'audio/wav', wrapped: true};
 }
 
-function pickBestPortugueseVoice(): SpeechSynthesisVoice | null {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  const voices = window.speechSynthesis.getVoices();
-  if (!voices.length) return null;
-
-  const ptVoices = voices.filter(
-    (v) => v.lang.toLowerCase().startsWith('pt-br') || v.lang.toLowerCase().startsWith('pt')
-  );
-  if (!ptVoices.length) return null;
-
-  const preferredMale = ptVoices.find((v) =>
-    /antonio|daniel|felipe|tiago|ricardo|google|microsoft/i.test(v.name)
-  );
-  return preferredMale || ptVoices[0];
-}
-
-function speakWithBrowserFallback({
-  text,
-  reason,
-  onStart,
-  onEnd,
-}: {
-  text: string;
-  reason: string;
-  onStart?: () => void;
-  onEnd?: () => void;
-}): void {
-  console.warn(
-    `[AudioEngine] FALLBACK speechSynthesis ACIONADO (${reason}). Voz do sistema será usada em vez do Gemini TTS.`
-  );
-
-  let finished = false;
-  const completeOnce = () => {
-    if (finished) return;
-    finished = true;
-    if (activeTimerId !== null) {
-      window.clearTimeout(activeTimerId);
-      activeTimerId = null;
-    }
-    onEnd?.();
-  };
-
-  const estimatedMs = Math.min(9000, Math.max(2600, text.length * 65));
-
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window && text.trim()) {
-    try {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'pt-BR';
-      utterance.pitch = 0.78;
-      utterance.rate = 0.94;
-      utterance.volume = 1;
-
-      const voice = pickBestPortugueseVoice();
-      if (voice) {
-        utterance.voice = voice;
-      }
-
-      utterance.onend = () => completeOnce();
-      utterance.onerror = () => completeOnce();
-
-      onStart?.();
-      window.speechSynthesis.speak(utterance);
-
-      // Safety cap in case mobile Safari misses speechSynthesis onend
-      activeTimerId = window.setTimeout(completeOnce, estimatedMs + 2500);
-      return;
-    } catch {
-      // Fall through to timed animation state
-    }
-  }
-
-  onStart?.();
-  activeTimerId = window.setTimeout(completeOnce, estimatedMs);
-}
-
 async function playWithHtmlAudioElement({
   generationId,
   audioBase64,
@@ -342,10 +396,10 @@ async function playWithHtmlAudioElement({
   generationId: number;
   audioBase64: string;
   audioMimeType?: string | null;
-  onStart?: () => void;
+  onStart?: (meta?: {durationMs?: number}) => void;
   onEnd?: () => void;
   onAudioVolume?: (volume: number) => void;
-}): Promise<boolean> {
+}): Promise<{started: boolean; durationMs?: number}> {
   let mediaSource: MediaElementAudioSourceNode | null = null;
   let analyser: AnalyserNode | null = null;
 
@@ -361,7 +415,7 @@ async function playWithHtmlAudioElement({
   };
 
   try {
-    if (generationId !== activePlaybackGeneration) return false;
+    if (generationId !== activePlaybackGeneration) return {started: false};
 
     const safeMime = (audioMimeType || 'audio/wav').split(';')[0].trim() || 'audio/wav';
     const audio = new Audio(`data:${safeMime};base64,${audioBase64}`);
@@ -428,7 +482,7 @@ async function playWithHtmlAudioElement({
       if (activeHtmlAudio === audio) {
         activeHtmlAudio = null;
       }
-      return false;
+      return {started: false};
     }
 
     if (onAudioVolume) {
@@ -446,7 +500,7 @@ async function playWithHtmlAudioElement({
             if (activeHtmlAudio === audio) {
               activeHtmlAudio = null;
             }
-            return false;
+            return {started: false};
           }
           mediaSource = ctx.createMediaElementSource(audio);
           analyser = ctx.createAnalyser();
@@ -488,12 +542,18 @@ async function playWithHtmlAudioElement({
       if (activeHtmlAudio === audio) {
         activeHtmlAudio = null;
       }
-      return false;
+      return {started: false};
     }
 
     started = true;
-    onStart?.();
-    console.info(`[AudioEngine] Reproduzindo áudio real via HTMLAudioElement (${safeMime}).`);
+    const durationMs =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? Math.round(audio.duration * 1000)
+        : undefined;
+    onStart?.(durationMs ? {durationMs} : undefined);
+    console.info(
+      `[AudioEngine] Reproduzindo áudio real via HTMLAudioElement (${safeMime}, durationMs=${durationMs ?? 'desconhecido'}).`
+    );
 
     if (onAudioVolume && !analyserConnected) {
       const pulseFallback = () => {
@@ -511,7 +571,7 @@ async function playWithHtmlAudioElement({
       activeAnimFrameId = window.requestAnimationFrame(pulseFallback);
     }
 
-    return started;
+    return {started, durationMs};
   } catch (err) {
     disconnectHtmlNodes();
     if (activeNodeCleanup === disconnectHtmlNodes) {
@@ -523,7 +583,7 @@ async function playWithHtmlAudioElement({
       activeHtmlAudio = null;
     }
     console.warn('[AudioEngine] Falha ao tocar via HTMLAudioElement:', err);
-    return false;
+    return {started: false};
   }
 }
 
@@ -531,8 +591,9 @@ export async function playSantaAudio({
   audioBase64,
   audioMimeType,
   fallbackText,
-  useBrowserFallback,
   disableBrowserFallback,
+  queueIfPlaying,
+  fadeOutMs,
   onStart,
   onEnd,
   onAudioVolume,
@@ -543,19 +604,56 @@ export async function playSantaAudio({
   fallbackText: string;
   useBrowserFallback?: boolean;
   disableBrowserFallback?: boolean;
-  onStart?: () => void;
+  queueIfPlaying?: boolean;
+  fadeOutMs?: number;
+  onStart?: (meta?: {durationMs?: number}) => void;
   onEnd?: () => void;
   onAudioVolume?: (volume: number) => void;
   onError?: (message: string) => void;
 }): Promise<PlaySantaAudioResult> {
-  stopCurrentSantaVoice();
-  const generationId = activePlaybackGeneration;
+  const myDispatchSeq = ++latestDispatchSeq;
+  const queueTicket = activeQueueAbortGeneration;
+
+  // Strict single-queue guarantee: never allow two audios simultaneously.
+  // Queued calls strictly wait for the previous audio's 'ended' event (even across async decode).
+  if (queueIfPlaying) {
+    while (activeEndPromise || isSantaAudioPlaying()) {
+      if (activeEndPromise) {
+        await activeEndPromise;
+      } else {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 30));
+      }
+      if (queueTicket !== activeQueueAbortGeneration) {
+        return {playedSource: 'none'};
+      }
+    }
+  } else if (isSantaAudioPlaying() || activeEndPromise) {
+    if (fadeOutMs === 0) {
+      stopCurrentSantaVoice();
+    } else {
+      await stopSantaAudioWithFade(fadeOutMs ?? 250);
+      if (myDispatchSeq !== latestDispatchSeq) {
+        return {playedSource: 'none'};
+      }
+    }
+  }
+
+  const generationId = ++activePlaybackGeneration;
+  const finishActiveEndPromise = createActiveEndPromise();
+
+  let endedNotified = false;
+  const notifyEndOnce = () => {
+    if (endedNotified) return;
+    endedNotified = true;
+    finishActiveEndPromise();
+    onEnd?.();
+  };
 
   let startedNotified = false;
-  const notifyStartOnce = () => {
+  const notifyStartOnce = (meta?: {durationMs?: number}) => {
     if (!startedNotified) {
       startedNotified = true;
-      onStart?.();
+      onStart?.(meta);
     }
   };
 
@@ -583,6 +681,7 @@ export async function playSantaAudio({
           }
           const decoded = await ctx.decodeAudioData(normalized.buffer.slice(0));
           if (generationId !== activePlaybackGeneration) {
+            finishActiveEndPromise();
             return {playedSource: 'none'};
           }
 
@@ -624,18 +723,24 @@ export async function playSantaAudio({
           compressor.attack.value = 0.004;
           compressor.release.value = 0.18;
 
-          // (7) Ganho final seco (sem ConvolverNode / wetGain)
+          // (7) WaveShaper soft-clip (tanh) após compressor limitando true-peak a -1 dBFS (~0.891)
+          const softClipper = ctx.createWaveShaper();
+          softClipper.curve = getSoftClipTanhCurve();
+          softClipper.oversample = '4x';
+
+          // (8) Ganho final seco (sem ConvolverNode / wetGain)
           const dryGain = ctx.createGain();
           dryGain.gain.value = 1.0;
 
-          // Grafo final: source -> highpass -> lowshelf -> presence -> lowpass -> analyser -> compressor -> dryGain -> destination
+          // Grafo final: source -> highpass -> lowshelf -> presence -> lowpass -> analyser -> compressor -> softClipper -> dryGain -> destination
           source.connect(highPassFilter);
           highPassFilter.connect(lowShelfFilter);
           lowShelfFilter.connect(presenceFilter);
           presenceFilter.connect(lowPassFilter);
           lowPassFilter.connect(analyser);
           analyser.connect(compressor);
-          compressor.connect(dryGain);
+          compressor.connect(softClipper);
+          softClipper.connect(dryGain);
           dryGain.connect(ctx.destination);
 
           let disconnectSpeechNodes: (() => void) | null = null;
@@ -648,13 +753,18 @@ export async function playSantaAudio({
               if (activeSourceNode === source) {
                 activeSourceNode = null;
               }
+              if (activeDryGain === dryGain) {
+                activeDryGain = null;
+              }
               if (activeNodeCleanup === disconnectSpeechNodes) {
                 activeNodeCleanup = null;
               }
               disconnectSpeechNodes?.();
               onAudioVolume?.(0);
               if (generationId === activePlaybackGeneration) {
-                onEnd?.();
+                notifyEndOnce();
+              } else {
+                finishActiveEndPromise();
               }
             };
 
@@ -667,6 +777,7 @@ export async function playSantaAudio({
                 lowPassFilter.disconnect();
                 analyser.disconnect();
                 compressor.disconnect();
+                softClipper.disconnect();
                 dryGain.disconnect();
               } catch {
                 // Ignore disconnect errors on cleanup
@@ -674,6 +785,7 @@ export async function playSantaAudio({
             };
 
             activeSourceNode = source;
+            activeDryGain = dryGain;
             activeNodeCleanup = disconnectSpeechNodes;
 
             const freqData = new Uint8Array(analyser.frequencyBinCount);
@@ -683,7 +795,11 @@ export async function playSantaAudio({
               activeAnimFrameId = window.requestAnimationFrame(checkVolume);
             };
 
-            notifyStartOnce();
+            const durationMs =
+              Number.isFinite(decoded.duration) && decoded.duration > 0
+                ? Math.round(decoded.duration * 1000)
+                : undefined;
+            notifyStartOnce(durationMs ? {durationMs} : undefined);
             source.start(0);
             console.info(
               `[AudioEngine] Reproduzindo áudio neural via AudioContext DSP (HP 80Hz -> LS 190Hz/+3.5dB -> PK 3kHz/+2.5dB -> LP 15.5kHz -> Compressor -18dB/4:1 -> dryGain, duration=${decoded.duration.toFixed(2)}s).`
@@ -691,10 +807,13 @@ export async function playSantaAudio({
             if (onAudioVolume) {
               activeAnimFrameId = window.requestAnimationFrame(checkVolume);
             }
-            return {playedSource: 'audiocontext'};
+            return {playedSource: 'audiocontext', durationMs};
           } catch (startErr) {
             if (activeSourceNode === source) {
               activeSourceNode = null;
+            }
+            if (activeDryGain === dryGain) {
+              activeDryGain = null;
             }
             if (activeNodeCleanup === disconnectSpeechNodes) {
               activeNodeCleanup = null;
@@ -715,20 +834,21 @@ export async function playSantaAudio({
       }
 
       if (generationId !== activePlaybackGeneration) {
+        finishActiveEndPromise();
         return {playedSource: 'none'};
       }
 
       // (b) Se falhar, tentar via HTMLAudioElement (data URI)
-      const htmlPlayed = await playWithHtmlAudioElement({
+      const htmlResult = await playWithHtmlAudioElement({
         generationId,
         audioBase64: normalizedBase64,
         audioMimeType: normalizedMime,
         onStart: notifyStartOnce,
-        onEnd,
+        onEnd: notifyEndOnce,
         onAudioVolume,
       });
-      if (htmlPlayed) {
-        return {playedSource: 'htmlaudio'};
+      if (htmlResult.started) {
+        return {playedSource: 'htmlaudio', durationMs: htmlResult.durationMs};
       }
       decodeFailureReason = decodeFailureReason || 'HTMLAudioElement falhou';
     } catch (err) {
@@ -741,6 +861,7 @@ export async function playSantaAudio({
   }
 
   if (generationId !== activePlaybackGeneration) {
+    finishActiveEndPromise();
     return {playedSource: 'none'};
   }
 
@@ -748,28 +869,17 @@ export async function playSantaAudio({
     const errMsg = `Áudio Gemini TTS não reproduzido (${decodeFailureReason}). Fallback de navegador bloqueado pelo modo estrito.`;
     console.warn(`[AudioEngine] ${errMsg}`);
     onError?.(errMsg);
-    onEnd?.();
+    notifyEndOnce();
     return {playedSource: 'none', error: errMsg};
   }
 
-  // (c) ÚLTIMO RECURSO: speechSynthesis
-  if (useBrowserFallback || fallbackText) {
-    speakWithBrowserFallback({
-      text: fallbackText,
-      reason: decodeFailureReason || 'useBrowserFallback=true',
-      onStart: notifyStartOnce,
-      onEnd,
-    });
-    return {playedSource: 'browser', error: decodeFailureReason || undefined};
-  }
-
-  notifyStartOnce();
   const estimatedMs = Math.min(7000, Math.max(2500, fallbackText.length * 55));
+  notifyStartOnce({durationMs: estimatedMs});
   activeTimerId = window.setTimeout(() => {
     activeTimerId = null;
-    onEnd?.();
+    notifyEndOnce();
   }, estimatedMs);
-  return {playedSource: 'none'};
+  return {playedSource: 'none', durationMs: estimatedMs, error: decodeFailureReason || undefined};
 }
 
 export function startIncomingRingtone(): void {

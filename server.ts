@@ -51,6 +51,8 @@ interface CachedGreeting {
   voiceSource: string;
   ttsError: string | null;
   unsupportedFieldError?: string | null;
+  callCount?: number;
+  farewellType?: FarewellType;
 }
 
 interface CachedBridge {
@@ -78,11 +80,17 @@ interface CachedAudioMagic {
 }
 
 const MAX_CACHE_ENTRIES = 100;
+const FAREWELL_TYPES_ORDER: readonly FarewellType[] = ['duendes', 'mamae', 'renas', 'carta'];
 const greetingCache = new Map<string, CachedGreeting>();
 const bridgeCache = new Map<string, CachedBridge>();
 const farewellCache = new Map<string, CachedFarewell>();
 const audioMagicCache = new Map<string, CachedAudioMagic>();
 const audioBank = new Map<string, {audioBase64: string; audioMimeType: string; text: string}>();
+const childCallCounters = new Map<string, number>();
+const lastChildCallScripts = new Map<
+  string,
+  {greetingText: string; bridgeText: string; farewellText: string}
+>();
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 function getHmacSecret(): string {
@@ -161,6 +169,30 @@ const PLAN_PRICES_BRL: Record<PlanId, {name: string; value: number}> = {
   '60s': {name: 'Conversa Mágica (60s)', value: 29.9},
   familia: {name: 'Passe Família Ilimitado', value: 39.9},
 };
+
+const PLAN_CHAR_LIMITS: Record<
+  PlanId,
+  {greeting: number; bridge: number; farewell: number; reply: number}
+> = {
+  '15s': {greeting: 90, bridge: 0, farewell: 60, reply: 0},
+  '30s': {greeting: 110, bridge: 80, farewell: 70, reply: 0},
+  '60s': {greeting: 140, bridge: 100, farewell: 80, reply: 160},
+  familia: {greeting: 140, bridge: 100, farewell: 80, reply: 160},
+  audio: {greeting: 165, bridge: 0, farewell: 80, reply: 0},
+};
+
+const pendingPixPayments = new Map<
+  string,
+  {
+    paymentId: string;
+    planId: PlanId;
+    value: number;
+    customerName: string;
+    customerEmail: string;
+    ref?: string;
+    createdAt: string;
+  }
+>();
 
 const ASAAS_BUYERS_COLLECTION = 'asaas_buyers';
 
@@ -330,6 +362,73 @@ async function fetchAsaasCustomer(
     };
   } catch {
     return {name: '', phone: '', email: ''};
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function createOrFindAsaasCustomer(params: {
+  name: string;
+  email: string;
+  cpfCnpj?: string;
+  apiKey: string;
+}): Promise<{id: string; error?: string}> {
+  const cleanName = params.name.trim();
+  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanCpfCnpj = (params.cpfCnpj || '').replace(/\D/g, '');
+
+  const abortCtrl = new AbortController();
+  const timeout = setTimeout(() => abortCtrl.abort(), 8000);
+  try {
+    const searchRes = await fetch(
+      `${getAsaasApiBaseUrl()}/customers?email=${encodeURIComponent(cleanEmail)}&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          access_token: params.apiKey,
+          'User-Agent': 'aistudio-build',
+        },
+        signal: abortCtrl.signal,
+      }
+    );
+    if (searchRes.ok) {
+      const searchJson = (await searchRes.json().catch(() => ({}))) as {
+        data?: Array<{id?: string}>;
+      };
+      const existingId = searchJson.data?.[0]?.id;
+      if (existingId && typeof existingId === 'string') {
+        return {id: existingId};
+      }
+    }
+
+    const createRes = await fetch(`${getAsaasApiBaseUrl()}/customers`, {
+      method: 'POST',
+      headers: {
+        access_token: params.apiKey,
+        'Content-Type': 'application/json',
+        'User-Agent': 'aistudio-build',
+      },
+      body: JSON.stringify({
+        name: cleanName,
+        email: cleanEmail,
+        notificationDisabled: true,
+        ...(cleanCpfCnpj ? {cpfCnpj: cleanCpfCnpj} : {}),
+      }),
+      signal: abortCtrl.signal,
+    });
+    const createJson = (await createRes.json().catch(() => ({}))) as {
+      id?: string;
+      errors?: Array<{description?: string}>;
+    };
+    if (!createRes.ok || !createJson.id) {
+      return {
+        id: '',
+        error: createJson.errors?.[0]?.description || `HTTP ${createRes.status} ao criar cliente Asaas`,
+      };
+    }
+    return {id: createJson.id};
+  } catch (err) {
+    return {id: '', error: extractReadableError(err)};
   } finally {
     clearTimeout(timeout);
   }
@@ -856,6 +955,84 @@ async function sendDailyDigestViaResend(): Promise<{sent: boolean; count: number
   }
 }
 
+const operationalAlertCooldowns = new Map<string, number>();
+const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+
+let ttsCallsDateKey = new Date().toLocaleDateString('en-CA', {timeZone: 'America/Sao_Paulo'});
+let ttsCallsTodayCount = 0;
+let ttsDailyLimitAlertSentDate: string | null = null;
+const TTS_DAILY_ALERT_THRESHOLD = 80;
+
+function refreshTtsDailyCounterDate(): string {
+  const today = new Date().toLocaleDateString('en-CA', {timeZone: 'America/Sao_Paulo'});
+  if (today !== ttsCallsDateKey) {
+    ttsCallsDateKey = today;
+    ttsCallsTodayCount = 0;
+    ttsDailyLimitAlertSentDate = null;
+  }
+  return today;
+}
+
+function incrementTtsCallsToday(modelUsed: string, voiceName: string): number {
+  const today = refreshTtsDailyCounterDate();
+  ttsCallsTodayCount += 1;
+  if (ttsCallsTodayCount > TTS_DAILY_ALERT_THRESHOLD && ttsDailyLimitAlertSentDate !== today) {
+    ttsDailyLimitAlertSentDate = today;
+    void sendOperationalAlertViaResend(
+      'tts-daily-80',
+      `Alerta de cota diária: ${ttsCallsTodayCount}/100 chamadas TTS hoje`,
+      `Data (America/Sao_Paulo): ${today}\nChamadas TTS ao vivo hoje: ${ttsCallsTodayCount}\nÚltimo modelo/voz: ${modelUsed} / ${voiceName}\nAproximação do teto Tier 1 de 100 RPD.`
+    );
+  }
+  return ttsCallsTodayCount;
+}
+
+async function sendOperationalAlertViaResend(
+  category: 'tts-429' | 'tts-daily-80' | 'asaas-webhook' | 'pix-create',
+  subject: string,
+  details: string
+): Promise<void> {
+  const now = Date.now();
+  const lastSentAt = operationalAlertCooldowns.get(category) || 0;
+  if (now - lastSentAt < ALERT_COOLDOWN_MS) {
+    return;
+  }
+
+  const apiKey = (process.env.RESEND_API_KEY || '').trim();
+  const ownerEmail = (process.env.OWNER_EMAIL || '').trim();
+  const fromEmail =
+    (process.env.RESEND_FROM_EMAIL || '').trim() || 'Chamada Papai Noel <onboarding@resend.dev>';
+  if (!apiKey || !ownerEmail) {
+    return;
+  }
+
+  operationalAlertCooldowns.set(category, now);
+  try {
+    await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [ownerEmail],
+        subject: `[Alerta Operacional · Noel] ${subject}`,
+        html: `<div style="font-family:sans-serif;color:#111;">
+          <h3>${escapeHtml(subject)}</h3>
+          <p><strong>Categoria:</strong> ${escapeHtml(category)}</p>
+          <p><strong>Horário (UTC):</strong> ${escapeHtml(new Date(now).toISOString())}</p>
+          <pre style="background:#f5f5f5;padding:12px;border-radius:8px;white-space:pre-wrap;">${escapeHtml(
+            details.slice(0, 1500)
+          )}</pre>
+        </div>`,
+      }),
+    });
+  } catch (err) {
+    console.warn(`[Alert Resend] Falha ao enviar alerta (${category}):`, extractReadableError(err));
+  }
+}
+
 let roundRobinKeyIndex = 0;
 
 const VOICE_DESIGN_ID_REGEX = /^voice_[A-Za-z0-9_-]+$/;
@@ -1118,6 +1295,149 @@ function lookupDiskAudioBank(
   return null;
 }
 
+function lookupDiskFallbackFile(
+  candidates: Array<{filename: string; mimeType: string}>
+): {audioBase64: string; audioMimeType: string; filePath: string} | null {
+  const bankDir = getAudioBankDirectory();
+  for (const candidate of candidates) {
+    const safeFilename = path.basename(candidate.filename);
+    const fullPath = path.resolve(bankDir, safeFilename);
+    if (!fullPath.startsWith(bankDir + path.sep)) continue;
+    if (fs.existsSync(fullPath)) {
+      try {
+        const buf = fs.readFileSync(fullPath);
+        if (buf.length > 100) {
+          return {
+            audioBase64: buf.toString('base64'),
+            audioMimeType: candidate.mimeType,
+            filePath: `/audio/bank/${safeFilename}`,
+          };
+        }
+      } catch {
+        // Ignore unreadable fallback file
+      }
+    }
+  }
+  return null;
+}
+
+function lookupBridgeDiskFallback(): {
+  audioBase64: string;
+  audioMimeType: string;
+  filePath: string;
+} | null {
+  return lookupDiskFallbackFile([
+    {filename: 'ponte_generica.wav', mimeType: 'audio/wav'},
+    {filename: 'ponte_generica.mp3', mimeType: 'audio/mpeg'},
+  ]);
+}
+
+function lookupFarewellDiskFallback(farewellType: FarewellType): {
+  audioBase64: string;
+  audioMimeType: string;
+  filePath: string;
+} | null {
+  return lookupDiskFallbackFile([
+    {filename: `despedida_${farewellType}.wav`, mimeType: 'audio/wav'},
+    {filename: `despedida_${farewellType}.mp3`, mimeType: 'audio/mpeg'},
+    {filename: 'despedida_generica.wav', mimeType: 'audio/wav'},
+    {filename: 'despedida_generica.mp3', mimeType: 'audio/mpeg'},
+  ]);
+}
+
+let replyFallbackRotationCounter = 0;
+function lookupReplyDiskFallback(): {
+  audioBase64: string;
+  audioMimeType: string;
+  filePath: string;
+} | null {
+  const idx = replyFallbackRotationCounter % 2;
+  replyFallbackRotationCounter += 1;
+  const first = idx === 0 ? 'reply_fallback_1' : 'reply_fallback_2';
+  const second = idx === 0 ? 'reply_fallback_2' : 'reply_fallback_1';
+  return lookupDiskFallbackFile([
+    {filename: `${first}.wav`, mimeType: 'audio/wav'},
+    {filename: `${second}.wav`, mimeType: 'audio/wav'},
+    {filename: 'resposta_generica.wav', mimeType: 'audio/wav'},
+    {filename: 'resposta_generica.mp3', mimeType: 'audio/mpeg'},
+    {filename: 'ponte_generica.wav', mimeType: 'audio/wav'},
+  ]);
+}
+
+/**
+ * Generates an audible, warm 2000ms Christmas sleigh-bell chime WAV (24kHz 16-bit mono PCM)
+ * when Gemini TTS fails AND ponte_generica.wav is absent on disk, guaranteeing bridge is NEVER silent.
+ */
+function generateGenericBridgeSynthWavBase64(durationMs = 2000): {
+  audioBase64: string;
+  audioMimeType: string;
+} {
+  const sampleRate = 24000;
+  const clampedMs = Math.max(500, Math.min(4000, durationMs));
+  const totalSamples = Math.floor((sampleRate * clampedMs) / 1000);
+  const pcmBuffer = Buffer.alloc(totalSamples * 2);
+
+  // Soft warm chime notes (E5, G5, C6, G5) across 2000ms
+  const notes = [
+    {freq: 659.25, startMs: 40, lenMs: 650},
+    {freq: 783.99, startMs: 360, lenMs: 700},
+    {freq: 1046.5, startMs: 720, lenMs: 950},
+    {freq: 783.99, startMs: 1200, lenMs: 750},
+  ];
+
+  for (let i = 0; i < totalSamples; i++) {
+    const tMs = (i / sampleRate) * 1000;
+    const tSec = i / sampleRate;
+    let mix = 0;
+
+    for (const note of notes) {
+      if (tMs >= note.startMs && tMs <= note.startMs + note.lenMs) {
+        const localSec = (tMs - note.startMs) / 1000;
+        const attack = Math.min(1, localSec / 0.025);
+        const decay = Math.exp(-localSec * 4.2);
+        const env = attack * decay;
+        const fundamental = Math.sin(2 * Math.PI * note.freq * tSec);
+        const overtone = 0.25 * Math.sin(2 * Math.PI * note.freq * 2 * tSec);
+        mix += (fundamental + overtone) * env * 0.28;
+      }
+    }
+
+    // Gentle global fade-out on last 120ms to prevent clicks
+    const remainingMs = clampedMs - tMs;
+    if (remainingMs < 120) {
+      mix *= Math.max(0, remainingMs / 120);
+    }
+
+    const clamped = Math.max(-0.9, Math.min(0.9, mix));
+    pcmBuffer.writeInt16LE(Math.round(clamped * 32767), i * 2);
+  }
+
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+
+  const wavHeader = Buffer.alloc(44);
+  wavHeader.write('RIFF', 0);
+  wavHeader.writeUInt32LE(36 + pcmBuffer.length, 4);
+  wavHeader.write('WAVE', 8);
+  wavHeader.write('fmt ', 12);
+  wavHeader.writeUInt32LE(16, 16);
+  wavHeader.writeUInt16LE(1, 20);
+  wavHeader.writeUInt16LE(numChannels, 22);
+  wavHeader.writeUInt32LE(sampleRate, 24);
+  wavHeader.writeUInt32LE(byteRate, 28);
+  wavHeader.writeUInt16LE(blockAlign, 32);
+  wavHeader.writeUInt16LE(bitsPerSample, 34);
+  wavHeader.write('data', 36);
+  wavHeader.writeUInt32LE(pcmBuffer.length, 40);
+
+  return {
+    audioBase64: Buffer.concat([wavHeader, pcmBuffer]).toString('base64'),
+    audioMimeType: 'audio/wav',
+  };
+}
+
 function setLimitedCache<T>(cache: Map<string, T>, key: string, value: T): void {
   if (cache.size >= MAX_CACHE_ENTRIES) {
     const oldestKey = cache.keys().next().value;
@@ -1268,22 +1588,25 @@ async function withKeyRotationRetry<T>(
   fn: (apiKey: string) => Promise<T>,
   maxAttempts = 3,
   rateLimitDelayMs = 1200,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  initialKeyOffset = 0
 ): Promise<T> {
   const keys = getConfiguredApiKeys();
-  const baseKey = getNextApiKey(0);
+  if (keys.length === 0) {
+    throw new Error('GEMINI_API_KEY ou GEMINI_API_KEYS não configurada no servidor.');
+  }
+  const startIdx = (roundRobinKeyIndex + initialKeyOffset) % keys.length;
+  if (initialKeyOffset === 0) {
+    roundRobinKeyIndex = (roundRobinKeyIndex + 1) % keys.length;
+  }
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (externalSignal?.aborted) {
       throw new Error('ABORTED: Requisição cancelada pelo cliente.');
     }
-    const attemptKey =
-      attempt === 1
-        ? baseKey
-        : keys.length > 1
-          ? getNextApiKey(attempt - 1)
-          : baseKey;
+    const keyIdx = (startIdx + attempt - 1) % keys.length;
+    const attemptKey = keys[keyIdx];
     try {
       return await fn(attemptKey);
     } catch (err) {
@@ -1389,27 +1712,69 @@ async function generateSantaText(params: {
   );
 }
 
-function truncateCleanly(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const slice = text.slice(0, maxChars).trim();
+type SantaScriptPart = 'greeting' | 'bridge' | 'farewell' | 'reply';
 
-  // Prefer ending on a complete sentence boundary
-  const sentenceMatch = slice.match(/^([\s\S]*[.!?…])\s+[^.!?…]*$/);
-  if (sentenceMatch && sentenceMatch[1] && sentenceMatch[1].length >= Math.floor(maxChars * 0.45)) {
-    return sentenceMatch[1].trim();
+function resolvePlanCharLimit(
+  maxCharsOrPlan: number | PlanId = 180,
+  part?: SantaScriptPart
+): number {
+  if (typeof maxCharsOrPlan === 'number') {
+    return maxCharsOrPlan;
   }
-
-  // Otherwise cut at a clean word boundary (never mid-word)
-  const lastSpace = slice.lastIndexOf(' ');
-  const wordSafe = (lastSpace > Math.floor(maxChars * 0.45) ? slice.slice(0, lastSpace) : slice)
-    .replace(/[,;:\-–—]+$/g, '')
-    .trim();
-
-  if (!wordSafe) return slice;
-  return /[.!?…]$/.test(wordSafe) ? wordSafe : `${wordSafe}...`;
+  if (maxCharsOrPlan && maxCharsOrPlan in PLAN_CHAR_LIMITS) {
+    const planLimits = PLAN_CHAR_LIMITS[maxCharsOrPlan];
+    if (part && part in planLimits) {
+      return planLimits[part];
+    }
+    return planLimits.greeting;
+  }
+  return 180;
 }
 
-function prepareSantaSpeechScript(text: string, maxChars = 180): string {
+function truncateCleanly(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+
+  // Prefer ending on a complete sentence boundary within maxChars
+  const headWithinCap = trimmed.slice(0, maxChars).trim();
+  const sentenceMatch = headWithinCap.match(/^([\s\S]*[.!?…])(?:\s+[^.!?…]*)?$/);
+  if (sentenceMatch && sentenceMatch[1]) {
+    const candidate = sentenceMatch[1].trim();
+    if (candidate.length >= Math.floor(maxChars * 0.45) && candidate.length <= maxChars) {
+      return candidate;
+    }
+  }
+
+  // Always cut at a whole-word boundary (never mid-word) and keep final length <= maxChars
+  const ellipsis = '...';
+  const budgetForWords = Math.max(1, maxChars - ellipsis.length);
+  const probeSlice = trimmed.slice(0, budgetForWords + 1);
+  const lastSpace = probeSlice.lastIndexOf(' ');
+  const wordCut =
+    lastSpace > 0
+      ? probeSlice.slice(0, lastSpace)
+      : trimmed.slice(0, Math.min(trimmed.length, budgetForWords));
+
+  const cleanWords = wordCut.replace(/[,;:\-–—.!?…]+$/g, '').trim();
+  if (!cleanWords) {
+    return trimmed.slice(0, maxChars);
+  }
+
+  if (cleanWords.length + ellipsis.length <= maxChars) {
+    return `${cleanWords}${ellipsis}`;
+  }
+  return cleanWords.slice(0, maxChars);
+}
+
+function prepareSantaSpeechScript(
+  text: string,
+  maxCharsOrPlan: number | PlanId = 180,
+  part?: SantaScriptPart
+): string {
+  const maxChars = resolvePlanCharLimit(maxCharsOrPlan, part);
+  if (maxChars <= 0) return '';
+
   let cleaned = (text || '')
     // Strip any leaked acting instructions or command prefixes
     .replace(
@@ -1505,6 +1870,69 @@ function ensurePlayableAudio(
   };
 }
 
+/**
+ * Normalizes 16-bit PCM WAV sample peak to `targetPeak` (default 0.89 ≈ -1 dBFS)
+ * before writing to disk or returning cached generic WAVs.
+ */
+function normalizeWavPeakBuffer(wavBuffer: Buffer, targetPeak = 0.89): Buffer {
+  if (
+    wavBuffer.length < 44 ||
+    wavBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+    wavBuffer.toString('ascii', 8, 12) !== 'WAVE'
+  ) {
+    return wavBuffer;
+  }
+
+  let audioFormat = 1;
+  let bitsPerSample = 16;
+  let dataOffset = -1;
+  let dataSize = 0;
+
+  let offset = 12;
+  while (offset + 8 <= wavBuffer.length) {
+    const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
+    const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+
+    if (chunkId === 'fmt ' && bodyStart + 16 <= wavBuffer.length) {
+      audioFormat = wavBuffer.readUInt16LE(bodyStart);
+      bitsPerSample = wavBuffer.readUInt16LE(bodyStart + 14);
+    } else if (chunkId === 'data') {
+      dataOffset = bodyStart;
+      dataSize = Math.min(chunkSize, Math.max(0, wavBuffer.length - bodyStart));
+      break;
+    }
+
+    const paddedChunkSize = chunkSize + (chunkSize % 2);
+    offset = bodyStart + paddedChunkSize;
+  }
+
+  if (audioFormat !== 1 || bitsPerSample !== 16 || dataOffset < 0 || dataSize < 2) {
+    return wavBuffer;
+  }
+
+  let maxAbs = 0;
+  const endOffset = dataOffset + dataSize - 1;
+  for (let i = dataOffset; i < endOffset; i += 2) {
+    const sample = wavBuffer.readInt16LE(i);
+    const abs = sample === -32768 ? 32768 : Math.abs(sample);
+    if (abs > maxAbs) maxAbs = abs;
+  }
+
+  if (maxAbs <= 0) {
+    return wavBuffer;
+  }
+
+  const targetAmplitude = Math.max(1, Math.min(32767, Math.round(targetPeak * 32767)));
+  const gain = targetAmplitude / maxAbs;
+  const out = Buffer.from(wavBuffer);
+  for (let i = dataOffset; i < endOffset; i += 2) {
+    const scaled = Math.round(out.readInt16LE(i) * gain);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, scaled)), i);
+  }
+  return out;
+}
+
 const SANTA_STYLE =
   'Caloroso e acolhedor, ritmo lento e sem pressa, sorriso audível, ternura de avô, respiração calma.';
 
@@ -1598,7 +2026,8 @@ async function synthesizeSantaVoice(
   text: string,
   requestedVoice?: string,
   requestedModel?: string,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  keyOffset = 0
 ): Promise<{
   audioBase64: string | null;
   audioMimeType: string | null;
@@ -1652,6 +2081,8 @@ async function synthesizeSantaVoice(
         if (externalSignal?.aborted) {
           throw new Error('ABORTED: Requisição cancelada pelo cliente.');
         }
+
+        incrementTtsCallsToday(ttsModel, voiceName);
 
         const controller = new AbortController();
         const unlinkSdkAbort = linkAbortSignal(externalSignal, controller);
@@ -1777,7 +2208,8 @@ async function synthesizeSantaVoice(
       },
       2,
       1200,
-      externalSignal
+      externalSignal,
+      keyOffset
     );
 
     console.info('[Gemini TTS] Resposta recebida:', {
@@ -1809,6 +2241,13 @@ async function synthesizeSantaVoice(
       console.info(`[Gemini TTS] Síntese abortada após desconexão do cliente (${ttsModel}).`);
     } else {
       console.error(`[Gemini TTS] Erro (${ttsModel} / ${voiceName}):`, message);
+      if (isRateLimitError(err) || /429|RESOURCE_EXHAUSTED|limite/i.test(message)) {
+        void sendOperationalAlertViaResend(
+          'tts-429',
+          'Limite 429 / RESOURCE_EXHAUSTED no Gemini TTS',
+          `Modelo: ${ttsModel}\nVoz: ${voiceName}\nErro: ${message}`
+        );
+      }
     }
     return {
       audioBase64: null,
@@ -1867,25 +2306,42 @@ function getFarewellDirective(farewellType: FarewellType): string {
   }
 }
 
-function getFarewellScript(farewellType: FarewellType, childName: string): string {
+function getFarewellScript(
+  farewellType: FarewellType,
+  childName: string,
+  maxChars = 80,
+  variationSeed = 1
+): string {
   const safeName = childName.trim() || 'meu bem';
-  let raw = '';
-  switch (farewellType) {
-    case 'mamae':
-      raw = `${safeName}, a Mamãe Noel chamou para o leite quentinho... Feliz Natal!`;
-      break;
-    case 'renas':
-      raw = `${safeName}, o Rodolfo chamou e o trenó vai decolar... Feliz Natal!`;
-      break;
-    case 'carta':
-      raw = `${safeName}, chegou uma carta urgente no Polo Norte... Feliz Natal!`;
-      break;
-    case 'duendes':
-    default:
-      raw = `${safeName}, os duendes estão aprontando na fábrica... Feliz Natal!`;
-      break;
-  }
-  return prepareSantaSpeechScript(raw, 90);
+  const pools: Record<FarewellType, string[]> = {
+    mamae: [
+      `${safeName}, a Mamãe Noel chamou para os biscoitos... Feliz Natal!`,
+      `${safeName}, a Mamãe Noel me chamou na cozinha... Feliz Natal!`,
+      `${safeName}, hora do leite quente com a Mamãe Noel... Feliz Natal!`,
+      `${safeName}, a Mamãe Noel chamou para conferir o trenó... Feliz Natal!`,
+    ],
+    renas: [
+      `${safeName}, o Rodolfo chamou para decolar agora... Feliz Natal!`,
+      `${safeName}, as renas já estão no quintal me chamando... Feliz Natal!`,
+      `${safeName}, o trenó vai levantar voo com o Rodolfo... Feliz Natal!`,
+      `${safeName}, as renas tocaram o guizo na porta... Feliz Natal!`,
+    ],
+    carta: [
+      `${safeName}, chegou uma carta urgente aqui... Feliz Natal!`,
+      `${safeName}, o correio mágico trouxe mil cartinhas... Feliz Natal!`,
+      `${safeName}, chegou saco cheio de cartinhas urgentes... Feliz Natal!`,
+      `${safeName}, preciso assinar as novas cartinhas agora... Feliz Natal!`,
+    ],
+    duendes: [
+      `${safeName}, os duendes estão aprontando aqui... Feliz Natal!`,
+      `${safeName}, os duendes precisaram de mim na fábrica... Feliz Natal!`,
+      `${safeName}, a oficina dos duendes virou uma festa... Feliz Natal!`,
+      `${safeName}, os duendes derrubaram os laços mágicos... Feliz Natal!`,
+    ],
+  };
+  const list = pools[farewellType] || pools.duendes;
+  const idx = Math.abs(variationSeed - 1) % list.length;
+  return prepareSantaSpeechScript(list[idx], maxChars);
 }
 
 function normalizeFarewellType(raw: string | undefined): FarewellType {
@@ -1898,38 +2354,127 @@ function normalizeFarewellType(raw: string | undefined): FarewellType {
 function buildFallbackGreeting(
   planId: PlanId,
   childName: string,
-  praise: string
+  praise: string,
+  advice = '',
+  variationSeed = 1
 ): string {
-  const cleanPraise = prepareSantaSpeechScript(praise, 90).replace(/[.!?…]+$/g, '');
-  const base = `Olá, ${childName}! Que alegria enorme ver você aqui na nossa chamada do Polo Norte...`;
+  const maxGreeting = PLAN_CHAR_LIMITS[planId].greeting;
+  const idx = Math.abs(variationSeed - 1) % 4;
+
   if (planId === '15s') {
-    return prepareSantaSpeechScript(
-      `Olá, ${childName}! Você está na minha Lista dos Bonzinhos deste ano... que orgulho!`,
-      180
-    );
+    const cleanPraise15 = prepareSantaSpeechScript(praise, 28).replace(/[.!?…]+$/g, '');
+    const cleanAdvice15 = prepareSantaSpeechScript(advice, 28).replace(/[.!?…]+$/g, '');
+    if (cleanPraise15 && cleanAdvice15) {
+      const variants = [
+        `Olá, ${childName}! Orgulho por ${cleanPraise15}... lembre de ${cleanAdvice15}!`,
+        `Oi, ${childName}! Adorei saber de ${cleanPraise15}... e cuide de ${cleanAdvice15}!`,
+        `Que alegria, ${childName}! Parabéns por ${cleanPraise15}... lembre de ${cleanAdvice15}!`,
+        `Alô, ${childName}! Vi daqui ${cleanPraise15}... continue firme com ${cleanAdvice15}!`,
+      ];
+      return prepareSantaSpeechScript(variants[idx], '15s', 'greeting');
+    }
+    if (cleanPraise15) {
+      const variants = [
+        `Olá, ${childName}! Que orgulho por ${cleanPraise15}... você brilhou!`,
+        `Oi, ${childName}! O Polo Norte vibrou com ${cleanPraise15}... parabéns!`,
+        `Que alegria ver você, ${childName}! Soube de ${cleanPraise15}... continue assim!`,
+        `Alô, ${childName}! Brilhou na nossa lista por ${cleanPraise15}... incrível!`,
+      ];
+      return prepareSantaSpeechScript(variants[idx], '15s', 'greeting');
+    }
+    if (cleanAdvice15) {
+      const variants = [
+        `Olá, ${childName}! Lembre sempre de ${cleanAdvice15}... Feliz Natal!`,
+        `Oi, ${childName}! Que alegria falar contigo... lembre de ${cleanAdvice15}!`,
+        `Alô, ${childName}! Você está na lista especial... lembre de ${cleanAdvice15}!`,
+        `Que lindo ver você, ${childName}! Capriche em ${cleanAdvice15}... um abraço!`,
+      ];
+      return prepareSantaSpeechScript(variants[idx], '15s', 'greeting');
+    }
+    const neutral15 = [
+      `Olá, ${childName}! Você está na Lista dos Bonzinhos deste ano... que alegria!`,
+      `Oi, ${childName}! Que felicidade atender você direto do Polo Norte!`,
+      `Alô, ${childName}! Seu nome brilhou dourado aqui no meu livro mágico!`,
+      `Que alegria te ver, ${childName}! A oficina inteira mandou um abração!`,
+    ];
+    return prepareSantaSpeechScript(neutral15[idx], '15s', 'greeting');
   }
-  const praisePart = cleanPraise ? ` Soube que você mandou muito bem, ${cleanPraise}.` : '';
+
+  const cleanPraise = prepareSantaSpeechScript(praise, 56).replace(/[.!?…]+$/g, '');
+  const openers = [
+    `Olá, ${childName}! Que alegria ver você na chamada do Polo Norte...`,
+    `Oi, ${childName}! Estava esperando tanto para conversar com você hoje...`,
+    `Que maravilha te ver na tela, ${childName}! O trenó inteiro sorriu aqui...`,
+    `Alô, ${childName}! Direto da minha oficina mágica, que bom falar contigo...`,
+  ];
+  const praiseLines = cleanPraise
+    ? [
+        ` Soube que você ${cleanPraise}.`,
+        ` Fiquei tão feliz ao saber que você ${cleanPraise}.`,
+        ` Os duendes comentaram que você ${cleanPraise}.`,
+        ` Anotei no livro dourado que você ${cleanPraise}.`,
+      ]
+    : ['', '', '', ''];
+  const questions = [
+    ' Como foi o seu dia hoje?',
+    ' O que você aprontou de bom hoje?',
+    ' Você já preparou o coração para o Natal?',
+    ' Me conta uma novidade legal sua?',
+  ];
+  const base = openers[idx];
+  const praisePart = praiseLines[idx];
   if (planId === '30s') {
-    return prepareSantaSpeechScript(`${base}${praisePart}`, 180);
+    return prepareSantaSpeechScript(`${base}${praisePart}`, maxGreeting);
   }
-  return prepareSantaSpeechScript(
-    `${base}${praisePart} Me conta... como foi o seu dia hoje?`,
-    180
-  );
+  return prepareSantaSpeechScript(`${base}${praisePart}${questions[idx]}`, maxGreeting);
 }
 
-function buildFallbackBridge(childName: string, advice: string): string {
-  const cleanAdvice = prepareSantaSpeechScript(advice, 90).replace(/[.!?…]+$/g, '');
-  if (cleanAdvice) {
-    return prepareSantaSpeechScript(
-      `Lembre-se sempre de ${cleanAdvice}... e me conta, ${childName}, qual presente você mais quer neste Natal?`,
-      180
-    );
+function buildFallbackBridge(
+  planId: PlanId,
+  childName: string,
+  advice: string,
+  praise = '',
+  variationSeed = 1
+): string {
+  const maxBridge = PLAN_CHAR_LIMITS[planId].bridge;
+  if (maxBridge <= 0) return '';
+  const idx = Math.abs(variationSeed - 1) % 4;
+  const cleanPraise = prepareSantaSpeechScript(praise, 28).replace(/[.!?…]+$/g, '');
+  const cleanAdvice = prepareSantaSpeechScript(advice, 34).replace(/[.!?…]+$/g, '');
+  if (cleanPraise && cleanAdvice) {
+    const variants = [
+      `Orgulho por ${cleanPraise}! Lembre de ${cleanAdvice}... qual presente você quer?`,
+      `Adorei saber de ${cleanPraise}... só lembre de ${cleanAdvice}! O que quer ganhar?`,
+      `Parabéns por ${cleanPraise}, ${childName}... capriche em ${cleanAdvice}! Qual seu pedido?`,
+      `Que bonito ver ${cleanPraise}! Lembre de ${cleanAdvice}... qual presente você sonha?`,
+    ];
+    return prepareSantaSpeechScript(variants[idx], planId, 'bridge');
   }
-  return prepareSantaSpeechScript(
-    `${childName}, continue sendo essa criança tão especial... qual presente você mais quer ganhar neste Natal?`,
-    180
-  );
+  if (cleanAdvice) {
+    const variants = [
+      `Lembre-se sempre de ${cleanAdvice}... e qual presente você quer neste Natal?`,
+      `${childName}, capriche em ${cleanAdvice}... qual presente mais faz seu olho brilhar?`,
+      `Combine comigo de cuidar de ${cleanAdvice}... e me diz o que quer ganhar!`,
+      `Não esqueça de ${cleanAdvice}, combinado? Agora me conte seu pedido de Natal!`,
+    ];
+    return prepareSantaSpeechScript(variants[idx], planId, 'bridge');
+  }
+  if (cleanPraise) {
+    const variants = [
+      `Que orgulho por ${cleanPraise}, ${childName}... qual presente quer neste Natal?`,
+      `Fiquei encantado com ${cleanPraise}... o que você pediu na sua cartinha?`,
+      `Parabéns por ${cleanPraise}, ${childName}! Qual brinquedo ou presente você sonha?`,
+      `Os duendes aplaudiram ${cleanPraise}! Me diga qual presente você mais deseja!`,
+    ];
+    return prepareSantaSpeechScript(variants[idx], planId, 'bridge');
+  }
+  const neutralVariants = [
+    `${childName}, continue brilhando... qual presente você mais quer ganhar neste Natal?`,
+    `Me conta um segredo, ${childName}... qual presente você colocou no topo da lista?`,
+    `Os duendes estão curiosos, ${childName}... o que você sonha ganhar neste Natal?`,
+    `Antes do trenó partir, ${childName}... qual presente vai te fazer pular de alegria?`,
+  ];
+  return prepareSantaSpeechScript(neutralVariants[idx], planId, 'bridge');
 }
 
 function buildFallbackAudioMagicText(
@@ -1991,6 +2536,43 @@ function pickNonRepeatingReplyFallback(childName: string, history: ChatTurn[]): 
   return prepareSantaSpeechScript(choices[idx], 160);
 }
 
+const OFFICIAL_DOMAIN_URL = 'https://noelchama.com.br';
+
+function isInternalOrPreviewHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    !lower ||
+    lower === '0.0.0.0' ||
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    (/^ais-(?:dev|pre)-/i.test(lower) && /\.run\.app$/i.test(lower))
+  );
+}
+
+function resolveOfficialDomainUrl(req?: Request): string {
+  const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/$/, '');
+  if (envAppUrl && envAppUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envAppUrl)) {
+    try {
+      const envHost = new URL(envAppUrl).hostname;
+      if (!/^ais-(?:dev|pre)-/i.test(envHost)) {
+        return envAppUrl;
+      }
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+  if (req) {
+    const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
+    const hostWithoutPort = reqHost.split(':')[0].toLowerCase();
+    if (hostWithoutPort && !isInternalOrPreviewHost(hostWithoutPort)) {
+      const proto = forwardedProto || req.protocol || 'https';
+      return `${proto}://${reqHost}`;
+    }
+  }
+  return OFFICIAL_DOMAIN_URL;
+}
+
 function resolvePublicBaseUrl(req: Request): string {
   const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
   const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
@@ -2003,20 +2585,13 @@ function resolvePublicBaseUrl(req: Request): string {
     return `${proto}://${reqHost}`;
   }
 
-  const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/$/, '');
-  if (envAppUrl && envAppUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envAppUrl)) {
-    return envAppUrl;
-  }
-  const reqOrigin = (req.get('origin') || '').trim();
-  if (reqOrigin && /^https?:\/\//i.test(reqOrigin)) {
-    return reqOrigin.replace(/\/$/, '');
-  }
-  return 'http://localhost:3000';
+  return resolveOfficialDomainUrl(req);
 }
 
 function applyAppUrlToHtml(html: string, baseUrl: string): string {
   return html
     .replace(/https:\/\/chamada-papai-noel\.onrender\.com/g, baseUrl)
+    .replace(/https:\/\/noelchama\.com\.br/g, baseUrl)
     .replace(/content="\/santa-avatar\.png"/g, `content="${baseUrl}/santa-avatar.png"`)
     .replace(/"image":\s*"\/santa-avatar\.png"/g, `"image": "${baseUrl}/santa-avatar.png"`);
 }
@@ -2024,6 +2599,7 @@ function applyAppUrlToHtml(html: string, baseUrl: string): string {
 function applyAppUrlToLlmsTxt(txt: string, baseUrl: string): string {
   return txt
     .replace(/https:\/\/chamada-papai-noel\.onrender\.com/g, baseUrl)
+    .replace(/https:\/\/noelchama\.com\.br/g, baseUrl)
     .replace(/:\s*\/\n/g, `: ${baseUrl}/\n`)
     .replace(/:\s*\/sitemap\.xml/g, `: ${baseUrl}/sitemap.xml`)
     .replace(/:\s*\/robots\.txt/g, `: ${baseUrl}/robots.txt`)
@@ -2238,6 +2814,21 @@ const checkAudioRateLimit = createIpRateLimiter(
   'Muitas solicitações de áudio em seguida. Aguarde alguns segundos e tente novamente.'
 );
 
+const payPixIpHits = new Map<string, number[]>();
+const payLinkIpHits = new Map<string, number[]>();
+
+const checkPayPixRateLimit = createIpRateLimiter(
+  payPixIpHits,
+  10,
+  'Muitas solicitações de PIX em seguida. Aguarde um minuto e tente novamente.'
+);
+
+const checkPayLinkRateLimit = createIpRateLimiter(
+  payLinkIpHits,
+  12,
+  'Muitas solicitações de checkout em seguida. Aguarde um minuto e tente novamente.'
+);
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -2288,7 +2879,7 @@ async function startServer() {
   });
 
   app.get('/robots.txt', (req: Request, res: Response) => {
-    const baseUrl = resolvePublicBaseUrl(req);
+    const baseUrl = resolveOfficialDomainUrl(req);
     const body = [
       'User-agent: *',
       'Allow: /',
@@ -2315,7 +2906,7 @@ async function startServer() {
   });
 
   app.get('/sitemap.xml', (req: Request, res: Response) => {
-    const baseUrl = resolvePublicBaseUrl(req);
+    const baseUrl = resolveOfficialDomainUrl(req);
     const lastmod = new Date().toISOString().split('T')[0];
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -2331,7 +2922,7 @@ async function startServer() {
   });
 
   app.get('/llms.txt', (req: Request, res: Response) => {
-    const baseUrl = resolvePublicBaseUrl(req);
+    const baseUrl = resolveOfficialDomainUrl(req);
     const candidates = [
       path.resolve(__dirname, 'public', 'llms.txt'),
       path.resolve(__dirname, 'dist', 'llms.txt'),
@@ -2346,9 +2937,12 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    refreshTtsDailyCounterDate();
     res.json({
       ok: true,
       keysConfigured: getConfiguredApiKeys().length,
+      firestoreConnected: Boolean(getFirestoreDb()),
+      ttsCallsToday: ttsCallsTodayCount,
       textModel: GEMINI_TEXT_MODEL,
       ttsModel: resolveSantaTtsModel(),
       ttsVoice: resolveSantaTtsVoice(),
@@ -2357,7 +2951,7 @@ async function startServer() {
 
   app.get('/api/pay/config', (req: Request, res: Response) => {
     res.json({
-      appUrl: resolvePublicBaseUrl(req),
+      appUrl: resolveOfficialDomainUrl(req),
       links: getAsaasPlanLinks(),
     });
   });
@@ -2383,7 +2977,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/pay/create-link', async (req: Request, res: Response) => {
+  app.post('/api/pay/create-link', checkPayLinkRateLimit, async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as {planId?: unknown; ref?: unknown};
       const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
@@ -2396,6 +2990,8 @@ async function startServer() {
       const planSpec = PLAN_PRICES_BRL[planId];
       const refId = sanitizeRefId(body.ref);
       const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
+      const callbackBaseUrl = resolveOfficialDomainUrl(req);
+      const successCallbackUrl = `${callbackBaseUrl}/?pagamento=ok`;
 
       if (!asaasApiKey) {
         const staticLink = getAsaasPlanLinks()[planId];
@@ -2427,6 +3023,10 @@ async function startServer() {
             billingType: 'UNDEFINED',
             chargeType: 'DETACHED',
             externalReference,
+            callback: {
+              successUrl: successCallbackUrl,
+              autoRedirect: true,
+            },
           }),
           signal: abortCtrl.signal,
         });
@@ -2457,12 +3057,362 @@ async function startServer() {
     }
   });
 
+  app.post('/api/pay/create-pix', checkPayPixRateLimit, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        planId?: unknown;
+        parentName?: unknown;
+        parentEmail?: unknown;
+        parentCpfCnpj?: unknown;
+        ref?: unknown;
+      };
+      const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
+      if (!rawPlanId || !(rawPlanId in PLAN_PRICES_BRL)) {
+        res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia ou audio.'});
+        return;
+      }
+
+      const parentName = typeof body.parentName === 'string' ? body.parentName.trim() : '';
+      const parentEmail =
+        typeof body.parentEmail === 'string' ? body.parentEmail.trim().toLowerCase() : '';
+      const parentCpfCnpj =
+        typeof body.parentCpfCnpj === 'string' ? body.parentCpfCnpj.trim() : '';
+
+      if (parentName.length < 2 || parentName.length > 80) {
+        res.status(400).json({error: 'Informe seu nome completo para gerar o PIX.'});
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parentEmail) || parentEmail.length > 120) {
+        res.status(400).json({error: 'Informe um e-mail válido para gerar o PIX.'});
+        return;
+      }
+
+      const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
+      if (!asaasApiKey) {
+        res.status(503).json({
+          error: 'ASAAS_API_KEY não configurada no servidor para gerar PIX.',
+        });
+        return;
+      }
+
+      const planId = rawPlanId as PlanId;
+      const planSpec = PLAN_PRICES_BRL[planId];
+      const refId = sanitizeRefId(body.ref);
+      const externalReference = refId ? `plan:${planId}|ref:${refId}` : planId;
+      const callbackBaseUrl = resolveOfficialDomainUrl(req);
+
+      const customerResult = await createOrFindAsaasCustomer({
+        name: parentName,
+        email: parentEmail,
+        cpfCnpj: parentCpfCnpj || undefined,
+        apiKey: asaasApiKey,
+      });
+      if (!customerResult.id) {
+        const msg = `Falha ao registrar cliente no Asaas: ${customerResult.error || 'erro desconhecido'}`;
+        void sendOperationalAlertViaResend('pix-create', 'Falha ao criar cliente Asaas no PIX', msg);
+        res.status(502).json({
+          error: msg,
+        });
+        return;
+      }
+
+      const tomorrowDueDate = new Date(Date.now() + 24 * 60 * 60 * 1000)
+        .toISOString()
+        .slice(0, 10);
+
+      const abortCtrl = new AbortController();
+      const timeout = setTimeout(() => abortCtrl.abort(), 9000);
+      try {
+        const payRes = await fetch(`${getAsaasApiBaseUrl()}/payments`, {
+          method: 'POST',
+          headers: {
+            access_token: asaasApiKey,
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify({
+            customer: customerResult.id,
+            billingType: 'PIX',
+            value: planSpec.value,
+            dueDate: tomorrowDueDate,
+            description: `Chamada Mágica - ${planSpec.name}`,
+            externalReference,
+            callback: {
+              successUrl: `${callbackBaseUrl}/?pagamento=ok`,
+              autoRedirect: true,
+            },
+          }),
+          signal: abortCtrl.signal,
+        });
+
+        const payJson = (await payRes.json().catch(() => ({}))) as {
+          id?: string;
+          status?: string;
+          errors?: Array<{description?: string}>;
+        };
+        if (!payRes.ok || !payJson.id) {
+          const detail = payJson.errors?.[0]?.description || `HTTP ${payRes.status}`;
+          const msg = `Falha ao criar cobrança PIX no Asaas: ${detail}`;
+          void sendOperationalAlertViaResend('pix-create', 'Falha ao criar cobrança PIX no Asaas', msg);
+          res.status(502).json({error: msg});
+          return;
+        }
+
+        const qrRes = await fetch(
+          `${getAsaasApiBaseUrl()}/payments/${encodeURIComponent(payJson.id)}/pixQrCode`,
+          {
+            method: 'GET',
+            headers: {
+              access_token: asaasApiKey,
+              'User-Agent': 'aistudio-build',
+            },
+            signal: abortCtrl.signal,
+          }
+        );
+        const qrJson = (await qrRes.json().catch(() => ({}))) as {
+          encodedImage?: string;
+          payload?: string;
+          expirationDate?: string;
+          errors?: Array<{description?: string}>;
+        };
+        if (!qrRes.ok || !qrJson.payload || !qrJson.encodedImage) {
+          const detail = qrJson.errors?.[0]?.description || `HTTP ${qrRes.status}`;
+          const msg = `Falha ao obter QR Code PIX no Asaas: ${detail}`;
+          void sendOperationalAlertViaResend('pix-create', 'Falha ao obter QR Code PIX no Asaas', msg);
+          res.status(502).json({error: msg});
+          return;
+        }
+
+        pendingPixPayments.set(payJson.id, {
+          paymentId: payJson.id,
+          planId,
+          value: planSpec.value,
+          customerName: parentName,
+          customerEmail: parentEmail,
+          ref: refId,
+          createdAt: new Date().toISOString(),
+        });
+
+        res.json({
+          paymentId: payJson.id,
+          planId,
+          value: planSpec.value,
+          payload: qrJson.payload,
+          encodedImage: qrJson.encodedImage,
+          expirationDate: qrJson.expirationDate,
+          status: payJson.status || 'PENDING',
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err) {
+      const msg = extractReadableError(err);
+      void sendOperationalAlertViaResend('pix-create', 'Erro inesperado ao criar PIX', msg);
+      res.status(500).json({error: msg});
+    }
+  });
+
+  app.get('/api/pay/status/:paymentId', async (req: Request, res: Response) => {
+    try {
+      const paymentId = (req.params.paymentId || '').trim();
+      if (!paymentId || !/^[A-Za-z0-9_-]{3,80}$/.test(paymentId)) {
+        res.status(400).json({paid: false, error: 'ID do pagamento inválido.'});
+        return;
+      }
+
+      const webhookRecord = paidPayments.get(paymentId);
+      const existingBuyer = await getAsaasBuyerDoc(paymentId);
+      const pendingMeta = pendingPixPayments.get(paymentId);
+      const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
+
+      let apiStatus = '';
+      let apiPaymentData: {
+        status?: string;
+        value?: number;
+        billingType?: string;
+        description?: string;
+        externalReference?: string;
+        customer?: string;
+        paymentDate?: string;
+      } | null = null;
+
+      if (asaasApiKey && (!webhookRecord || !webhookRecord.token)) {
+        const abortCtrl = new AbortController();
+        const timeout = setTimeout(() => abortCtrl.abort(), 7000);
+        try {
+          const apiRes = await fetch(
+            `${getAsaasApiBaseUrl()}/payments/${encodeURIComponent(paymentId)}`,
+            {
+              method: 'GET',
+              headers: {
+                access_token: asaasApiKey,
+                'User-Agent': 'aistudio-build',
+              },
+              signal: abortCtrl.signal,
+            }
+          );
+          if (apiRes.ok) {
+            apiPaymentData = (await apiRes.json()) as {
+              status?: string;
+              value?: number;
+              billingType?: string;
+              description?: string;
+              externalReference?: string;
+              customer?: string;
+              paymentDate?: string;
+            };
+            apiStatus = (apiPaymentData.status || '').toUpperCase();
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+
+      const apiConfirmed = isAsaasPaidStatus(apiStatus);
+      const existingPaid = Boolean(existingBuyer && isAsaasPaidStatus(existingBuyer.status));
+      const webhookPaid = Boolean(webhookRecord);
+
+      if (!apiConfirmed && !existingPaid && !webhookPaid) {
+        res.json({
+          paid: false,
+          status: apiStatus || existingBuyer?.status || 'PENDING',
+          paymentId,
+        });
+        return;
+      }
+
+      const finalPlanId =
+        existingBuyer?.planId ||
+        webhookRecord?.planId ||
+        pendingMeta?.planId ||
+        inferPlanIdFromPayment({
+          externalReference: apiPaymentData?.externalReference,
+          description: apiPaymentData?.description,
+          value: apiPaymentData?.value,
+        });
+
+      const finalValue =
+        apiPaymentData?.value ?? webhookRecord?.value ?? existingBuyer?.amount ?? pendingMeta?.value;
+      const amountCheck = validatePaymentAmount(finalPlanId, finalValue);
+      if (!amountCheck.ok) {
+        res.status(400).json({
+          paid: false,
+          status: apiStatus || 'ERROR',
+          paymentId,
+          error: `Valor do pagamento divergente para o plano ${finalPlanId}.`,
+        });
+        return;
+      }
+
+      const finalRef =
+        existingBuyer?.ref ||
+        webhookRecord?.ref ||
+        extractRefFromExternalReference(apiPaymentData?.externalReference) ||
+        pendingMeta?.ref;
+
+      const fetchedCustomer = apiPaymentData?.customer
+        ? await fetchAsaasCustomer(apiPaymentData.customer, asaasApiKey)
+        : {name: '', phone: '', email: ''};
+
+      const buyer = {
+        name:
+          fetchedCustomer.name ||
+          existingBuyer?.buyer?.name ||
+          webhookRecord?.customerName ||
+          pendingMeta?.customerName ||
+          '',
+        phone: fetchedCustomer.phone || existingBuyer?.buyer?.phone || '',
+        email: (
+          fetchedCustomer.email ||
+          existingBuyer?.buyer?.email ||
+          webhookRecord?.customerEmail ||
+          pendingMeta?.customerEmail ||
+          ''
+        ).toLowerCase(),
+        ...(fetchedCustomer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj
+          ? {cpfCnpj: fetchedCustomer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj}
+          : {}),
+      };
+
+      const now = Date.now();
+      const expiresAtMs = now + 7 * 24 * 60 * 60 * 1000;
+      const token =
+        webhookRecord?.token ||
+        signEntitlementToken({
+          pid: paymentId,
+          plan: finalPlanId,
+          planId: finalPlanId,
+          paid: true,
+          iat: now,
+          exp: expiresAtMs,
+          expiresAt: expiresAtMs,
+          ...(finalRef ? {ref: finalRef} : {}),
+        });
+
+      const source: PaidPaymentRecord['source'] =
+        apiConfirmed && webhookRecord ? 'both' : apiConfirmed ? 'api' : 'webhook';
+      const resolvedAmount =
+        typeof finalValue === 'number' && Number.isFinite(finalValue)
+          ? finalValue
+          : PLAN_PRICES_BRL[finalPlanId].value;
+
+      await persistAsaasBuyerRecord({
+        paymentId,
+        planId: finalPlanId,
+        status: apiStatus || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        amount: resolvedAmount,
+        billingType: apiPaymentData?.billingType || existingBuyer?.billingType || 'PIX',
+        customerId: apiPaymentData?.customer || existingBuyer?.customerId,
+        buyer,
+        ref: finalRef,
+        token,
+        expiresAtMs,
+        paidAt: apiPaymentData?.paymentDate || existingBuyer?.timestamps?.paidAt,
+      });
+
+      paidPayments.set(paymentId, {
+        paymentId,
+        planId: finalPlanId,
+        status: apiStatus || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        value: resolvedAmount,
+        customerName: buyer.name || undefined,
+        customerEmail: buyer.email || undefined,
+        ref: finalRef,
+        verifiedAt: new Date().toISOString(),
+        source,
+        token,
+      });
+
+      if (finalRef) {
+        recordReferralConversion(finalRef, paymentId);
+      }
+
+      const magicLink = `/?chamada=true&token=${encodeURIComponent(token)}`;
+      res.json({
+        paid: true,
+        status: apiStatus || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        paymentId,
+        planId: finalPlanId,
+        token,
+        magicLink,
+        ...(finalRef ? {ref: finalRef} : {}),
+      });
+    } catch (err) {
+      res.status(500).json({paid: false, status: 'ERROR', error: extractReadableError(err)});
+    }
+  });
+
   app.post('/api/pay/asaas', async (req: Request, res: Response) => {
     const webhookSecret = (process.env.ASAAS_WEBHOOK_TOKEN || '').trim();
     const envSecret = (process.env.SECRET || '').trim();
     const authSecret = webhookSecret || envSecret;
 
     if (!authSecret) {
+      void sendOperationalAlertViaResend(
+        'asaas-webhook',
+        'Webhook Asaas sem ASAAS_WEBHOOK_TOKEN configurado',
+        'Requisição recebida em /api/pay/asaas mas ASAAS_WEBHOOK_TOKEN está vazio.'
+      );
       res.status(503).json({error: 'ASAAS_WEBHOOK_TOKEN não configurado no servidor.'});
       return;
     }
@@ -2496,6 +3446,11 @@ async function startServer() {
     }
 
     if (!signatureValid) {
+      void sendOperationalAlertViaResend(
+        'asaas-webhook',
+        'Assinatura inválida no webhook Asaas',
+        `IP: ${req.ip || 'unknown'} | header presente=${Boolean(accessTokenHeader || sigHeaderRaw)}`
+      );
       res.status(401).json({error: 'Assinatura do webhook Asaas inválida.'});
       return;
     }
@@ -2524,6 +3479,11 @@ async function startServer() {
     const status = (payment.status || '').toUpperCase();
 
     if (!paymentId || !/^[A-Za-z0-9_-]{3,80}$/.test(paymentId)) {
+      void sendOperationalAlertViaResend(
+        'asaas-webhook',
+        'Payload inválido no webhook Asaas (payment.id)',
+        `Event: ${event} | Status: ${status}`
+      );
       res.status(400).json({error: 'payment.id inválido no payload Asaas.'});
       return;
     }
@@ -2570,8 +3530,14 @@ async function startServer() {
 
     const amountCheck = validatePaymentAmount(planId, payment.value);
     if (!amountCheck.ok) {
+      const msg = `Valor do pagamento divergente para o plano ${planId}: esperado >= R$ ${amountCheck.expected.toFixed(2)}.`;
+      void sendOperationalAlertViaResend(
+        'asaas-webhook',
+        `Valor divergente no webhook Asaas (${paymentId})`,
+        msg
+      );
       res.status(400).json({
-        error: `Valor do pagamento divergente para o plano ${planId}: esperado >= R$ ${amountCheck.expected.toFixed(2)}.`,
+        error: msg,
       });
       return;
     }
@@ -3007,6 +3973,36 @@ async function startServer() {
     res.json(result);
   });
 
+  app.get('/api/bank/names', (_req: Request, res: Response) => {
+    const existingSet = new Set(listAudioBankFiles().map((f) => f.filename));
+    const names = TOP_NAMES.map((name) => {
+      const slug = normalizeAudioBankSlug(name);
+      const filename = `ola_${slug}.wav`;
+      return {
+        name,
+        slug,
+        filename,
+        exists: existingSet.has(filename) || existingSet.has(`ola_${slug}.mp3`),
+      };
+    });
+    res.json({
+      total: names.length,
+      names,
+      genericClips: [
+        'ola_generico.wav',
+        'ponte_generica.wav',
+        'despedida_mamae.wav',
+        'despedida_duendes.wav',
+        'despedida_renas.wav',
+        'despedida_carta.wav',
+        'despedida_generica.wav',
+        'reply_fallback_1.wav',
+        'reply_fallback_2.wav',
+      ],
+      liveTtsNote: 'Nomes fora do banco usam síntese Gemini TTS ao vivo na chamada.',
+    });
+  });
+
   app.get('/api/admin/bank/list', (req: Request, res: Response) => {
     if (!requireAdminToken(req, res)) return;
     const files = listAudioBankFiles();
@@ -3023,7 +4019,7 @@ async function startServer() {
       createRequestAbortController(req, res);
 
     try {
-      const body = (req.body || {}) as {overwrite?: boolean};
+      const body = (req.body || {}) as {overwrite?: boolean; extraNames?: string[] | string};
       const overwrite = Boolean(body.overwrite);
       const bankDir = getAudioBankDirectory();
       fs.mkdirSync(bankDir, {recursive: true});
@@ -3071,18 +4067,56 @@ async function startServer() {
             180
           ),
         },
+        {
+          filename: 'despedida_generica.wav',
+          text: prepareSantaSpeechScript(
+            'Já preciso voltar para a oficina mágica aqui no Polo Norte! Um beijo e Feliz Natal!',
+            180
+          ),
+        },
+        {
+          filename: 'reply_fallback_1.wav',
+          text: prepareSantaSpeechScript('Ah, que legal! Me conta mais sobre isso!', 180),
+        },
+        {
+          filename: 'reply_fallback_2.wav',
+          text: prepareSantaSpeechScript('Entendi! E o que mais você quer me contar hoje?', 180),
+        },
       ];
 
-      const nameClips: Array<{filename: string; text: string}> = TOP_NAMES.map((name) => {
+      const seenSlugs = new Set<string>();
+      const nameClips: Array<{filename: string; text: string}> = [];
+      for (const name of TOP_NAMES) {
         const slug = normalizeAudioBankSlug(name);
-        return {
+        if (!slug || seenSlugs.has(slug)) continue;
+        seenSlugs.add(slug);
+        nameClips.push({
           filename: `ola_${slug}.wav`,
           text: prepareSantaSpeechScript(
             `Olá, ${name}! Que alegria enorme ver você aqui na nossa chamada do Polo Norte...`,
             180
           ),
-        };
-      });
+        });
+      }
+
+      const rawExtras = Array.isArray(body.extraNames)
+        ? body.extraNames
+        : typeof body.extraNames === 'string'
+          ? body.extraNames.split(/[,;\n]+/)
+          : [];
+      for (const rawExtra of rawExtras) {
+        const cleanExtra = typeof rawExtra === 'string' ? rawExtra.trim().slice(0, 40) : '';
+        const slug = normalizeAudioBankSlug(cleanExtra);
+        if (!cleanExtra || !slug || seenSlugs.has(slug)) continue;
+        seenSlugs.add(slug);
+        nameClips.push({
+          filename: `ola_${slug}.wav`,
+          text: prepareSantaSpeechScript(
+            `Olá, ${cleanExtra}! Que alegria enorme ver você aqui na nossa chamada do Polo Norte...`,
+            180
+          ),
+        });
+      }
 
       const allClips = [...genericClips, ...nameClips];
       let gerados = 0;
@@ -3147,7 +4181,8 @@ async function startServer() {
 
         try {
           const buf = Buffer.from(synth.audioBase64, 'base64');
-          fs.writeFileSync(targetPath, buf);
+          const normalizedBuf = normalizeWavPeakBuffer(buf, 0.89);
+          fs.writeFileSync(targetPath, normalizedBuf);
           gerados += 1;
         } catch (writeErr) {
           falhas += 1;
@@ -3403,8 +4438,25 @@ async function startServer() {
   });
 
   // Global Debug Mode Status & Unlock Routes (works across localhost, ais-pre, and custom domains)
-  app.get('/api/debug/status', (_req: Request, res: Response) => {
+  app.get('/api/debug/status', (req: Request, res: Response) => {
     const hasEnv = (name: string): boolean => Boolean((process.env[name] || '').trim());
+    const expectedAdmin = (process.env.ADMIN_TOKEN || '').trim();
+    const providedAdmin = (req.get('x-admin-token') || '').trim();
+    const isAuthenticated =
+      Boolean(expectedAdmin) &&
+      Boolean(providedAdmin) &&
+      timingSafeStringEqual(providedAdmin, expectedAdmin);
+
+    if (!isAuthenticated) {
+      res.json({
+        debugActive: true,
+        requiresAdminToken: Boolean(expectedAdmin) || isProd,
+        authenticated: false,
+        environment: isProd ? 'production' : 'development',
+      });
+      return;
+    }
+
     const configured: Record<string, boolean> = {
       GEMINI_API_KEY: getConfiguredApiKeys().length > 0,
       SECRET: hasEnv('SECRET'),
@@ -3427,7 +4479,8 @@ async function startServer() {
 
     res.json({
       debugActive: true,
-      requiresAdminToken: configured.ADMIN_TOKEN || isProd,
+      requiresAdminToken: Boolean(expectedAdmin) || isProd,
+      authenticated: true,
       environment: isProd ? 'production' : 'development',
       missingEnvVars,
       configured,
@@ -3696,11 +4749,35 @@ async function startServer() {
       const praise = validation.praise;
       const advice = validation.advice;
       const planId: PlanId = requestedPlan;
-      const farewellType = normalizeFarewellType(body.farewellType);
 
+      // TASK 5.7: Track consecutive calls per (parentId + childName) and rotate scripts + farewellType
+      const cookies = parseCookies(req);
+      const parentSessionId = verifyParentSessionCookie(cookies.santa_parent_session);
+      const parentId = parentSessionId || entitlement.ref || entitlement.pid || 'guest';
+      const counterKey = `${parentId}::${normalizeCompareText(childName) || childName.toLowerCase()}`;
+      const callCount = (childCallCounters.get(counterKey) || 0) + 1;
+      childCallCounters.set(counterKey, callCount);
+      if (childCallCounters.size > 2000) {
+        const oldestKey = childCallCounters.keys().next().value;
+        if (oldestKey) {
+          childCallCounters.delete(oldestKey);
+          lastChildCallScripts.delete(oldestKey);
+        }
+      }
+
+      const requestedFarewellType = normalizeFarewellType(body.farewellType);
+      const baseFarewellIdx = Math.max(0, FAREWELL_TYPES_ORDER.indexOf(requestedFarewellType));
+      const farewellType: FarewellType =
+        callCount === 1
+          ? requestedFarewellType
+          : FAREWELL_TYPES_ORDER[(baseFarewellIdx + callCount - 1) % FAREWELL_TYPES_ORDER.length];
+
+      const previousScripts = lastChildCallScripts.get(counterKey);
       const isQuick15sPlan = planId === '15s';
-      const audioBankKey = `${planId}:${childName.toLowerCase()}:${childAge}:${praise}:${advice}`;
-      const cacheKey = `${audioBankKey}:${farewellType}`;
+      const precheckedDiskGreeting = lookupDiskAudioBank(childName);
+      const hasBankGreeting = Boolean(precheckedDiskGreeting);
+      const greetingBankCacheKey = `ola:${childName.toLowerCase()}:call${hasBankGreeting ? 1 : callCount}`;
+      const cacheKey = `${planId}:${childName.toLowerCase()}:${childAge}:${praise}:${advice}:call${callCount}:${farewellType}`;
 
       const cached = greetingCache.get(cacheKey);
       if (
@@ -3717,55 +4794,77 @@ async function startServer() {
           farewellType,
           planId,
         });
-        res.json(cached);
+        res.json({
+          ...cached,
+          callCount,
+          farewellType,
+        });
         return;
       }
 
-      let planDirective = '';
-      if (isQuick15sPlan) {
-        planDirective =
-          'Gere UMA fala bem curtinha (1 frase, máximo 16 palavras) chamando pelo nome, com alegria natalina, dizendo que está na lista dos bonzinhos.';
-      } else if (planId === '30s') {
-        planDirective =
-          'Gere UMA fala calorosa e alegre (máximo 2 frases curtas, 16 a 24 palavras) chamando pelo nome e elogiando o que ela fez de bom (NÃO inclua o conselho nem pergunta do presente aqui, eles vão no bridgeText).';
-      } else {
-        planDirective =
-          'Gere UMA abertura alegre e mágica (máximo 2 frases curtas, 16 a 24 palavras) chamando pelo nome, citando o elogio e fazendo UMA pergunta curta inicial para a criança responder.';
-      }
+      const planCaps = PLAN_CHAR_LIMITS[planId] || PLAN_CHAR_LIMITS['30s'];
+
+      // T9 MODO BANK-FIRST:
+      // - 15s: promete apenas nome + despedida (sem bridge, sem elogio/conselho).
+      // - 30s/60s/familia: greetingText é apenas boas-vindas calorosa pelo nome (Ato 1 do banco quando existir);
+      //   elogio + conselho + pergunta do presente vão APENAS no bridgeText (Ato 2, 1 TTS).
+      const planDirective = isQuick15sPlan
+        ? `Gere UMA fala bem curtinha (NO MÁXIMO ${planCaps.greeting} caracteres, 1 a 2 frases curtas) chamando ${childName} pelo nome, com alegria natalina, dizendo que está na lista dos bonzinhos.`
+        : `Gere UMA saudação curta e alegre (NO MÁXIMO ${planCaps.greeting} caracteres, 1 a 2 frases curtas) apenas chamando ${childName} pelo nome com alegria natalina (NÃO inclua elogio, conselho nem pergunta do presente aqui, pois tudo isso vai apenas no bridgeText).`;
 
       const bridgeDirective = isQuick15sPlan
         ? 'Para plano de 15s, retorne bridgeText como string vazia "".'
-        : `Instruções para bridgeText (ATO 2 — conselho + pergunta do presente, APENAS fala direta para a criança):
-- Integre com carinho o conselho dos pais${advice ? ` ("${advice}")` : ' (incentivo gentil)'} e faça UMA pergunta calorosa sobre qual presente ${childName} mais quer ganhar neste Natal.
-- Use 1 ou 2 frases curtas (máximo 24 palavras) e reticências "..." para pausa natural. NUNCA escreva "Ho ho ho" nem rótulos.`;
+        : `Instruções para bridgeText (ATO 2 — elogio + conselho + pergunta do presente, APENAS fala direta para a criança, NO MÁXIMO ${planCaps.bridge} caracteres):
+- Integre com carinho${praise ? ` o elogio ("${praise}")` : ' um elogio natalino'} e o conselho dos pais${advice ? ` ("${advice}")` : ' (incentivo gentil)'}, e faça UMA pergunta calorosa sobre qual presente ${childName} mais quer ganhar neste Natal.
+- Use NO MÁXIMO ${planCaps.bridge} caracteres e reticências "..." para pausa natural. NUNCA escreva "Ho ho ho" nem rótulos.`;
 
-      const prompt = `Você é o verdadeiro Papai Noel brasileiro em uma chamada de vídeo ao vivo com uma criança querida.
+      const uniquenessDirective = `Variação obrigatória — Chamada nº ${callCount} (seed=${callCount}):
+- Esta é a chamada nº ${callCount} para ${childName}. Varie COMPLETAMENTE as expressões, abertura, perguntas e despedida em relação a qualquer outra chamada.
+- Motivo da despedida desta chamada: ${farewellType} (${getFarewellDirective(farewellType)}).${
+        previousScripts
+          ? `\n- PROIBIDO repetir ou parafrasear de perto estas falas da chamada anterior:\n  * greeting anterior: "${previousScripts.greetingText}"${
+              previousScripts.bridgeText ? `\n  * bridge anterior: "${previousScripts.bridgeText}"` : ''
+            }\n  * farewell anterior: "${previousScripts.farewellText}"`
+          : ''
+      }`;
+
+      const prompt = `Você é o verdadeiro Papai Noel brasileiro em chamada de vídeo ao vivo com uma criança querida.
 Informações da família (NUNCA repita rótulos como "Nome:" ou "Elogio:", integre naturalmente na fala):
 - Criança: ${childName}
 ${childAge ? `- Idade: ${childAge} anos` : ''}
-${praise ? `- Algo bom que ela fez: ${praise}` : ''}
-${advice ? `- Conselho carinhoso dos pais: ${advice}` : ''}
+${!isQuick15sPlan && praise ? `- Algo bom que ela fez: ${praise}` : ''}
+${!isQuick15sPlan && advice ? `- Conselho carinhoso dos pais: ${advice}` : ''}
 
-Instruções para greetingText (ATO 1 — APENAS a fala direta para a criança ouvir):
+${uniquenessDirective}
+
+Instruções para greetingText (ATO 1 — APENAS a fala direta para a criança ouvir, NO MÁXIMO ${planCaps.greeting} caracteres):
 - Escreva em português do Brasil natural, com sorriso na voz, entusiasmo natalino genuíno, calor humano e ritmo acolhedor.
-- NUNCA escreva "Ho ho ho" ou "Ho, ho, ho" (o riso será gerado por tag sonora). Comece com saudação calorosa como "Olá, ${childName}! Que alegria ver você...".
+- NUNCA escreva "Ho ho ho" ou "Ho, ho, ho" (o riso será gerado por tag sonora). Comece com saudação calorosa e variada citando ${childName}.
 - Use pontuação expressiva natural (reticências "..." para pausas afetivas, vírgulas leves, pontos e no máximo 1 ponto de exclamação onde fizer sentido).
 - ${planDirective}
+- OBRIGATÓRIO: greetingText deve ter NO MÁXIMO ${planCaps.greeting} caracteres.
 - NUNCA inclua instruções, colchetes, parênteses, aspas, asteriscos ou rótulos de formulário.
 
 ${bridgeDirective}
 
-Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 caracteres):
+Instruções para farewellText (ATO 3 — despedida final curta, OBRIGATORIAMENTE NO MÁXIMO ${planCaps.farewell} caracteres):
 - Motivo da despedida: ${getFarewellDirective(farewellType)}
 - NUNCA escreva "Ho ho ho", colchetes, rótulos ou metadados.
-- Gere uma despedida animada, carinhosa e curta (máximo 12 palavras e OBRIGATORIAMENTE até 90 caracteres) citando ${childName} e desejando Feliz Natal!`;
+- Gere uma despedida animada, carinhosa e curta (OBRIGATORIAMENTE até ${planCaps.farewell} caracteres) citando ${childName} e desejando Feliz Natal!`;
 
-      let greetingText = buildFallbackGreeting(planId, childName, praise);
-      let bridgeText = isQuick15sPlan ? '' : buildFallbackBridge(childName, advice);
-      let farewellText = getFarewellScript(farewellType, childName);
+      let greetingText = isQuick15sPlan
+        ? buildFallbackGreeting('15s', childName, '', '', callCount)
+        : buildFallbackGreeting(planId, childName, '', '', callCount);
+      let bridgeText = isQuick15sPlan
+        ? ''
+        : buildFallbackBridge(planId, childName, advice, praise, callCount);
+      let farewellText = getFarewellScript(farewellType, childName, planCaps.farewell, callCount);
+
+      // No plano 15s quando o nome está no banco, 0 chamadas externas (nem texto nem TTS)
+      const needsTextGeneration = !(isQuick15sPlan && hasBankGreeting);
 
       try {
-        if (getConfiguredApiKeys().length > 0 && !routeAbortController.signal.aborted) {
+        if (needsTextGeneration && getConfiguredApiKeys().length > 0 && !routeAbortController.signal.aborted) {
           const textResult = await generateSantaText({
             contents: prompt,
             externalSignal: routeAbortController.signal,
@@ -3786,13 +4885,16 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
             farewellText?: string;
           };
           if (parsed.greetingText?.trim()) {
-            greetingText = prepareSantaSpeechScript(parsed.greetingText, 180) || greetingText;
+            greetingText =
+              prepareSantaSpeechScript(parsed.greetingText, planId, 'greeting') || greetingText;
           }
-          if (!isQuick15sPlan && parsed.bridgeText?.trim()) {
-            bridgeText = prepareSantaSpeechScript(parsed.bridgeText, 180) || bridgeText;
+          if (!isQuick15sPlan && planCaps.bridge > 0 && parsed.bridgeText?.trim()) {
+            bridgeText =
+              prepareSantaSpeechScript(parsed.bridgeText, planId, 'bridge') || bridgeText;
           }
           if (parsed.farewellText?.trim()) {
-            farewellText = prepareSantaSpeechScript(parsed.farewellText, 90) || farewellText;
+            farewellText =
+              prepareSantaSpeechScript(parsed.farewellText, planId, 'farewell') || farewellText;
           }
         }
       } catch (err) {
@@ -3800,6 +4902,41 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
           return;
         }
         console.warn('Greeting text fallback used:', extractReadableError(err));
+      }
+
+      // Hard anti-repetition safeguard across consecutive calls for the same child
+      if (previousScripts) {
+        if (normalizeCompareText(greetingText) === normalizeCompareText(previousScripts.greetingText)) {
+          for (let offset = 1; offset <= 4; offset += 1) {
+            const candidate = buildFallbackGreeting(planId, childName, '', '', callCount + offset);
+            if (normalizeCompareText(candidate) !== normalizeCompareText(previousScripts.greetingText)) {
+              greetingText = candidate;
+              break;
+            }
+          }
+        }
+        if (
+          !isQuick15sPlan &&
+          bridgeText &&
+          normalizeCompareText(bridgeText) === normalizeCompareText(previousScripts.bridgeText)
+        ) {
+          for (let offset = 1; offset <= 4; offset += 1) {
+            const candidate = buildFallbackBridge(planId, childName, advice, praise, callCount + offset);
+            if (normalizeCompareText(candidate) !== normalizeCompareText(previousScripts.bridgeText)) {
+              bridgeText = candidate;
+              break;
+            }
+          }
+        }
+        if (normalizeCompareText(farewellText) === normalizeCompareText(previousScripts.farewellText)) {
+          for (let offset = 1; offset <= 4; offset += 1) {
+            const candidate = getFarewellScript(farewellType, childName, planCaps.farewell, callCount + offset);
+            if (normalizeCompareText(candidate) !== normalizeCompareText(previousScripts.farewellText)) {
+              farewellText = candidate;
+              break;
+            }
+          }
+        }
       }
 
       if (routeAbortController.signal.aborted || res.writableEnded) {
@@ -3815,17 +4952,17 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
         unsupportedFieldError?: string;
         resolvedText?: string;
       }> => {
-        const diskBankHit = !praise && !advice ? lookupDiskAudioBank(childName) : null;
-        if (diskBankHit) {
+        // T9 #1: Ato 1 SEMPRE usa ola_<slug>.wav/.mp3 do banco quando existir em TODOS os planos de vídeo
+        if (precheckedDiskGreeting) {
           return {
-            audioBase64: diskBankHit.audioBase64,
-            audioMimeType: diskBankHit.audioMimeType,
+            audioBase64: precheckedDiskGreeting.audioBase64,
+            audioMimeType: precheckedDiskGreeting.audioMimeType,
             useBrowserFallback: false,
             voiceSource: 'audio-bank',
           };
         }
-        if (audioBank.has(audioBankKey)) {
-          const cachedBank = audioBank.get(audioBankKey)!;
+        if (audioBank.has(greetingBankCacheKey)) {
+          const cachedBank = audioBank.get(greetingBankCacheKey)!;
           return {
             audioBase64: cachedBank.audioBase64,
             audioMimeType: cachedBank.audioMimeType,
@@ -3834,31 +4971,59 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
             resolvedText: cachedBank.text,
           };
         }
+        // TTS ao vivo apenas se o nome NÃO estiver no banco
         const genRes = await synthesizeSantaVoice(
           greetingText,
           undefined,
           undefined,
-          routeAbortController.signal
+          routeAbortController.signal,
+          0
         );
         if (genRes.audioBase64 && genRes.audioMimeType && !routeAbortController.signal.aborted) {
-          setLimitedCache(audioBank, audioBankKey, {
+          setLimitedCache(audioBank, greetingBankCacheKey, {
             audioBase64: genRes.audioBase64,
             audioMimeType: genRes.audioMimeType,
             text: greetingText,
           });
+          return {
+            audioBase64: genRes.audioBase64,
+            audioMimeType: genRes.audioMimeType,
+            useBrowserFallback: false,
+            voiceSource: genRes.voiceSource,
+            ttsError: genRes.ttsError,
+            unsupportedFieldError: genRes.unsupportedFieldError,
+          };
         }
+
+        // Em 429/RESOURCE_EXHAUSTED ou falha TTS: fallback do banco em disco imediatamente (nunca silêncio)
+        const diskGeneric = lookupDiskFallbackFile([
+          {filename: 'ola_generico.wav', mimeType: 'audio/wav'},
+          {filename: 'ola_generico.mp3', mimeType: 'audio/mpeg'},
+          {filename: 'ponte_generica.wav', mimeType: 'audio/wav'},
+        ]);
+        if (diskGeneric) {
+          return {
+            audioBase64: diskGeneric.audioBase64,
+            audioMimeType: diskGeneric.audioMimeType,
+            useBrowserFallback: false,
+            voiceSource: 'audio-bank-fallback',
+            ttsError: genRes.ttsError,
+          };
+        }
+        const chimeFallback = generateGenericBridgeSynthWavBase64(2200);
+        const normChime = normalizeWavPeakBuffer(Buffer.from(chimeFallback.audioBase64, 'base64'), 0.89);
         return {
-          audioBase64: genRes.audioBase64,
-          audioMimeType: genRes.audioMimeType,
-          useBrowserFallback: genRes.useBrowserFallback,
-          voiceSource: genRes.voiceSource,
+          audioBase64: normChime.toString('base64'),
+          audioMimeType: chimeFallback.audioMimeType,
+          useBrowserFallback: false,
+          voiceSource: 'synth-greeting-fallback',
           ttsError: genRes.ttsError,
-          unsupportedFieldError: genRes.unsupportedFieldError,
         };
       };
 
-      const bridgeCacheKey = `${planId}|${childName.toLowerCase()}|${advice}|${bridgeText}`;
+      const bridgeCacheKey = `${planId}|${childName.toLowerCase()}|${praise}|${advice}|call${callCount}|${bridgeText}`;
       const resolveBridgeAudio = async (): Promise<CachedBridge> => {
+        // T9 #2: Plano 15s não tem bridge (0 TTS)
         if (isQuick15sPlan || !bridgeText) {
           return {
             bridgeText: '',
@@ -3872,49 +5037,85 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
         if (cachedBridge && cachedBridge.bridgeAudioBase64) {
           return cachedBridge;
         }
+
+        // Só escalona 400ms se Ato 1 também precisar de TTS ao vivo
+        if (!hasBankGreeting) {
+          await abortableSleep(400, routeAbortController.signal);
+        }
+        // T9 #3: 30s/60s/familia fazem 1 TTS apenas no bridge (elogio + conselho + pergunta do presente)
         const synthBridge = await synthesizeSantaVoice(
           bridgeText,
           undefined,
           undefined,
-          routeAbortController.signal
+          routeAbortController.signal,
+          hasBankGreeting ? 0 : 1
         );
+
+        let finalAudioBase64 = synthBridge.audioBase64;
+        let finalAudioMimeType = synthBridge.audioMimeType;
+        const finalUseBrowserFallback = false;
+        let finalVoiceSource: string = synthBridge.voiceSource;
+
+        // Se TTS do bridge falhar/429 -> fallback ponte_generica.wav; se ausente -> síntese genérica 2000ms
+        if (!finalAudioBase64 && !routeAbortController.signal.aborted) {
+          const diskBridge = lookupBridgeDiskFallback();
+          if (diskBridge) {
+            finalAudioBase64 = diskBridge.audioBase64;
+            finalAudioMimeType = diskBridge.audioMimeType;
+            finalVoiceSource = 'audio-bank-bridge';
+          } else {
+            const synthWav = generateGenericBridgeSynthWavBase64(2000);
+            const normSynth = normalizeWavPeakBuffer(Buffer.from(synthWav.audioBase64, 'base64'), 0.89);
+            finalAudioBase64 = normSynth.toString('base64');
+            finalAudioMimeType = synthWav.audioMimeType;
+            finalVoiceSource = 'synth-bridge-2000ms';
+          }
+        }
+
         const result: CachedBridge = {
           bridgeText,
-          bridgeAudioBase64: synthBridge.audioBase64,
-          bridgeAudioMimeType: synthBridge.audioMimeType,
-          useBrowserFallback: synthBridge.useBrowserFallback,
-          voiceSource: synthBridge.voiceSource,
+          bridgeAudioBase64: finalAudioBase64,
+          bridgeAudioMimeType: finalAudioMimeType,
+          useBrowserFallback: finalUseBrowserFallback,
+          voiceSource: finalVoiceSource,
         };
-        if (result.bridgeAudioBase64 && !routeAbortController.signal.aborted) {
+        if (
+          result.bridgeAudioBase64 &&
+          result.voiceSource !== 'synth-bridge-2000ms' &&
+          !routeAbortController.signal.aborted
+        ) {
           setLimitedCache(bridgeCache, bridgeCacheKey, result);
         }
         return result;
       };
 
-      const farewellCacheKey = `${farewellType}|${childName.toLowerCase()}|${farewellText}`;
       const resolveFarewellAudio = async (): Promise<CachedFarewell> => {
-        const cachedFarewell = farewellCache.get(farewellCacheKey);
-        if (cachedFarewell && cachedFarewell.farewellAudioBase64) {
-          return cachedFarewell;
+        // T9 #2 & #3: Farewell SEMPRE vem do banco em TODOS os planos de vídeo (0 TTS)
+        const diskFarewell = lookupFarewellDiskFallback(farewellType);
+        if (diskFarewell) {
+          return {
+            farewellText,
+            farewellAudioBase64: diskFarewell.audioBase64,
+            farewellAudioMimeType: diskFarewell.audioMimeType,
+            useBrowserFallback: false,
+            voiceSource: 'audio-bank-farewell',
+            ttsError: null,
+          };
         }
-        const synthFarewell = await synthesizeSantaVoice(
-          farewellText,
-          undefined,
-          undefined,
-          routeAbortController.signal
+
+        const chimeFarewell = generateGenericBridgeSynthWavBase64(1800);
+        const normChime = normalizeWavPeakBuffer(
+          Buffer.from(chimeFarewell.audioBase64, 'base64'),
+          0.89
         );
-        const result: CachedFarewell = {
+        return {
           farewellText,
-          farewellAudioBase64: synthFarewell.audioBase64,
-          farewellAudioMimeType: synthFarewell.audioMimeType,
-          useBrowserFallback: synthFarewell.useBrowserFallback,
-          voiceSource: synthFarewell.voiceSource,
-          ttsError: synthFarewell.ttsError || null,
+          farewellAudioBase64: normChime.toString('base64'),
+          farewellAudioMimeType: chimeFarewell.audioMimeType,
+          useBrowserFallback: false,
+          voiceSource: 'synth-farewell-fallback',
+          ttsError: null,
         };
-        if (result.farewellAudioBase64 && !routeAbortController.signal.aborted) {
-          setLimitedCache(farewellCache, farewellCacheKey, result);
-        }
-        return result;
       };
 
       const [greetingAudio, bridgeAudioPayload, farewellAudioPayload] = await Promise.all([
@@ -3931,6 +5132,12 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
         greetingText = greetingAudio.resolvedText;
       }
 
+      lastChildCallScripts.set(counterKey, {
+        greetingText,
+        bridgeText: bridgeAudioPayload.bridgeText,
+        farewellText,
+      });
+
       const payload: CachedGreeting = {
         greetingText,
         greetingAudioBase64: greetingAudio.audioBase64,
@@ -3945,9 +5152,11 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
         farewellAudioMimeType: farewellAudioPayload.farewellAudioMimeType,
         farewellUseBrowserFallback: farewellAudioPayload.useBrowserFallback,
         farewellVoiceSource: farewellAudioPayload.voiceSource,
-        useBrowserFallback: greetingAudio.useBrowserFallback,
+        useBrowserFallback: false,
         voiceSource: greetingAudio.voiceSource,
         ttsError: greetingAudio.ttsError || null,
+        callCount,
+        farewellType,
         ...(greetingAudio.unsupportedFieldError
           ? {unsupportedFieldError: greetingAudio.unsupportedFieldError}
           : {}),
@@ -3955,8 +5164,11 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
 
       if (
         payload.greetingAudioBase64 &&
+        payload.voiceSource !== 'synth-greeting-fallback' &&
         payload.farewellAudioBase64 &&
-        (isQuick15sPlan || payload.bridgeAudioBase64)
+        payload.farewellVoiceSource !== 'synth-farewell-fallback' &&
+        (isQuick15sPlan ||
+          (payload.bridgeAudioBase64 && payload.bridgeVoiceSource !== 'synth-bridge-2000ms'))
       ) {
         setLimitedCache(greetingCache, cacheKey, payload);
       }
@@ -3985,7 +5197,7 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
 
   app.post('/api/santa/farewell', async (req: Request, res: Response) => {
     try {
-      const body = (req.body || {}) as FarewellBody & {token?: string};
+      const body = (req.body || {}) as FarewellBody & {token?: string; planId?: PlanId};
       const entitlement = verifyEntitlementToken(extractEntitlementTokenFromReq(req));
       if (!entitlement || entitlement.plan === 'audio') {
         res.status(402).json({requiresCheckout: true, error: 'Token de chamada inválido ou ausente.'});
@@ -3997,51 +5209,61 @@ Instruções para farewellText (ATO 3 — despedida final curta, NO MÁXIMO 90 c
         return;
       }
 
+      const planId: PlanId =
+        body.planId && body.planId in PLAN_CHAR_LIMITS ? body.planId : entitlement.plan;
+      const maxFarewell = PLAN_CHAR_LIMITS[planId]?.farewell || 80;
       const childName = validation.childName;
       const farewellType = normalizeFarewellType(body.farewellType);
       const rawFarewell =
         (typeof body.farewellText === 'string' ? body.farewellText.trim() : '') ||
-        getFarewellScript(farewellType, childName);
+        getFarewellScript(farewellType, childName, maxFarewell);
       const farewellText =
-        prepareSantaSpeechScript(rawFarewell, 90) || getFarewellScript(farewellType, childName);
+        prepareSantaSpeechScript(rawFarewell, maxFarewell) ||
+        getFarewellScript(farewellType, childName, maxFarewell);
 
-      const cacheKey = `${farewellType}|${childName.toLowerCase()}|${farewellText}`;
-      const cached = farewellCache.get(cacheKey);
-      if (cached && cached.farewellAudioBase64) {
-        res.json(cached);
+      // T9: Farewell vem do banco (0 TTS)
+      const diskFarewell = lookupFarewellDiskFallback(farewellType);
+      if (diskFarewell) {
+        res.json({
+          farewellText,
+          farewellAudioBase64: diskFarewell.audioBase64,
+          farewellAudioMimeType: diskFarewell.audioMimeType,
+          useBrowserFallback: false,
+          voiceSource: 'audio-bank-farewell',
+          ttsError: null,
+        });
         return;
       }
 
-      const farewellAudio = await synthesizeSantaVoice(farewellText);
-
-      const payload: CachedFarewell = {
+      const chimeFarewell = generateGenericBridgeSynthWavBase64(1800);
+      const normChime = normalizeWavPeakBuffer(
+        Buffer.from(chimeFarewell.audioBase64, 'base64'),
+        0.89
+      );
+      res.json({
         farewellText,
-        farewellAudioBase64: farewellAudio.audioBase64,
-        farewellAudioMimeType: farewellAudio.audioMimeType,
-        useBrowserFallback: farewellAudio.useBrowserFallback,
-        voiceSource: farewellAudio.voiceSource,
-        ttsError: farewellAudio.ttsError || null,
-      };
-
-      if (payload.farewellAudioBase64) {
-        setLimitedCache(farewellCache, cacheKey, payload);
-      }
-
-      res.json(payload);
+        farewellAudioBase64: normChime.toString('base64'),
+        farewellAudioMimeType: chimeFarewell.audioMimeType,
+        useBrowserFallback: false,
+        voiceSource: 'synth-farewell-fallback',
+        ttsError: null,
+      });
     } catch (error) {
       const message = extractReadableError(error);
       console.error('/api/santa/farewell error:', message);
       const body = (req.body || {}) as FarewellBody;
+      const farewellType = normalizeFarewellType(body.farewellType);
       const fallbackText = getFarewellScript(
-        normalizeFarewellType(body.farewellType),
+        farewellType,
         (typeof body.childName === 'string' ? body.childName.trim() : '') || 'pequeno amigo'
       );
+      const diskFarewell = lookupFarewellDiskFallback(farewellType);
       res.json({
         farewellText: fallbackText,
-        farewellAudioBase64: null,
-        farewellAudioMimeType: null,
-        useBrowserFallback: true,
-        voiceSource: 'browser',
+        farewellAudioBase64: diskFarewell?.audioBase64 || null,
+        farewellAudioMimeType: diskFarewell?.audioMimeType || null,
+        useBrowserFallback: false,
+        voiceSource: diskFarewell ? 'audio-bank-farewell' : 'none',
         ttsError: message,
       });
     }
@@ -4183,7 +5405,7 @@ A criança acabou de dizer: "${effectiveTranscript}"
 REGRAS OBRIGATÓRIAS:
 - NUNCA escreva "Ho ho ho" ou "Ho, ho, ho" no texto.
 - PROIBIDO repetir a última frase do Papai Noel no histórico${lastSantaTurn ? ` ("${lastSantaTurn}")` : ''}.
-- Responda em NO MÁXIMO 14 palavras em português brasileiro alegre, carinhoso, acolhedor e com entusiasmo natalino natural.
+- Responda em NO MÁXIMO 160 caracteres (até 14 palavras) em português brasileiro alegre, carinhoso, acolhedor e com entusiasmo natalino natural.
 - Use reticências "..." quando quiser pausa suave e pontuação expressiva natural (sem excesso de "!").
 - Retorne APENAS a fala direta para a criança ouvir, sem instruções, aspas, colchetes ou asteriscos.`;
 
@@ -4196,7 +5418,7 @@ REGRAS OBRIGATÓRIAS:
           externalSignal: routeAbortController.signal,
         });
         if (replyResult && replyResult.text?.trim()) {
-          const candidate = prepareSantaSpeechScript(replyResult.text, 160);
+          const candidate = prepareSantaSpeechScript(replyResult.text, '60s', 'reply');
           if (
             candidate &&
             (!lastSantaTurn ||
@@ -4238,13 +5460,26 @@ REGRAS OBRIGATÓRIAS:
 
       if (timeoutId) clearTimeout(timeoutId);
 
+      let replyAudioBase64 = audio.audioBase64;
+      let replyAudioMimeType = audio.audioMimeType;
+      let replyVoiceSource: string = audio.voiceSource;
+
+      if (!replyAudioBase64) {
+        const diskReply = lookupReplyDiskFallback();
+        if (diskReply) {
+          replyAudioBase64 = diskReply.audioBase64;
+          replyAudioMimeType = diskReply.audioMimeType;
+          replyVoiceSource = 'audio-bank-reply';
+        }
+      }
+
       sendChunkObj({
         transcript,
         replyText,
-        audioBase64: audio.audioBase64,
-        audioMimeType: audio.audioMimeType,
-        useBrowserFallback: audio.useBrowserFallback,
-        voiceSource: audio.voiceSource,
+        audioBase64: replyAudioBase64,
+        audioMimeType: replyAudioMimeType,
+        useBrowserFallback: false,
+        voiceSource: replyVoiceSource,
         done: true,
       });
 
@@ -4256,11 +5491,14 @@ REGRAS OBRIGATÓRIAS:
       }
       const message = extractReadableError(error);
       console.error('/api/santa/reply stream error:', message);
+      const diskReply = lookupReplyDiskFallback();
       sendChunkObj({
         transcript: (typeof body.childText === 'string' ? body.childText : '').trim(),
         replyText: safeTimeoutReply,
-        audioBase64: null,
-        audioMimeType: null,
+        audioBase64: diskReply?.audioBase64 || null,
+        audioMimeType: diskReply?.audioMimeType || null,
+        voiceSource: diskReply ? 'audio-bank-reply' : 'none',
+        useBrowserFallback: false,
         done: true,
         error: message,
       });
@@ -4324,7 +5562,7 @@ REGRAS OBRIGATÓRIAS:
       const refId = sanitizeRefId(body.ref);
 
       const cacheKey = `${childName.toLowerCase()}|${childAge}|${praise}|${advice}|${presetScript}`;
-      const baseUrl = resolvePublicBaseUrl(req);
+      const baseUrl = resolveOfficialDomainUrl(req);
       const buildShareUrl = (finalText: string) => {
         const sharePayload = Buffer.from(
           JSON.stringify({
@@ -4413,28 +5651,59 @@ REGRAS OBRIGATÓRIAS:
         return;
       }
 
+      // T9 #5: Plano audio mantém 1 TTS personalizado; em 429 retry 1x (via withKeyRotationRetry maxAttempts=2) e depois fallback do banco
       const synth = await synthesizeSantaVoice(
         audioText,
         undefined,
         DEFAULT_GEMINI_TTS_MODEL,
-        routeAbortController.signal
+        routeAbortController.signal,
+        0
       );
 
       if (routeAbortController.signal.aborted || res.writableEnded) {
         return;
       }
 
-      if (synth.audioBase64 && synth.audioMimeType) {
+      let finalAudioBase64 = synth.audioBase64;
+      let finalAudioMimeType = synth.audioMimeType;
+      let finalVoiceSource: string = synth.voiceSource;
+      let finalAudioText = audioText;
+
+      if (finalAudioBase64 && finalAudioMimeType) {
         setLimitedCache(audioMagicCache, cacheKey, {
-          audioText,
-          audioBase64: synth.audioBase64,
-          audioMimeType: synth.audioMimeType,
-          voiceSource: synth.voiceSource,
+          audioText: finalAudioText,
+          audioBase64: finalAudioBase64,
+          audioMimeType: finalAudioMimeType,
+          voiceSource: finalVoiceSource,
         });
+      } else {
+        const diskGenericAudio = lookupDiskFallbackFile([
+          {filename: 'ola_generico.wav', mimeType: 'audio/wav'},
+          {filename: 'ola_generico.mp3', mimeType: 'audio/mpeg'},
+          {filename: 'despedida_generica.wav', mimeType: 'audio/wav'},
+          {filename: 'ponte_generica.wav', mimeType: 'audio/wav'},
+        ]);
+        if (diskGenericAudio) {
+          finalAudioBase64 = diskGenericAudio.audioBase64;
+          finalAudioMimeType = diskGenericAudio.audioMimeType;
+          finalVoiceSource = 'audio-bank-fallback';
+          finalAudioText = 'Olá, meu bem! O Papai Noel passou aqui para te desejar um Feliz Natal cheio de alegria!';
+        } else {
+          const chimeAudio = generateGenericBridgeSynthWavBase64(2500);
+          const normChime = normalizeWavPeakBuffer(
+            Buffer.from(chimeAudio.audioBase64, 'base64'),
+            0.89
+          );
+          finalAudioBase64 = normChime.toString('base64');
+          finalAudioMimeType = chimeAudio.audioMimeType;
+          finalVoiceSource = 'synth-audio-fallback';
+        }
       }
 
       const isQuotaError = Boolean(
-        synth.ttsError && /429|RESOURCE_EXHAUSTED|limite|cota/i.test(synth.ttsError)
+        !finalAudioBase64 &&
+          synth.ttsError &&
+          /429|RESOURCE_EXHAUSTED|limite|cota/i.test(synth.ttsError)
       );
 
       void recordChildSubmissionForPayment(entitlement.pid, {
@@ -4446,13 +5715,13 @@ REGRAS OBRIGATÓRIAS:
       });
 
       res.json({
-        audioBase64: synth.audioBase64,
-        audioMimeType: synth.audioMimeType,
-        mimeType: synth.audioMimeType,
-        audioText,
-        shareUrl: buildShareUrl(audioText),
+        audioBase64: finalAudioBase64,
+        audioMimeType: finalAudioMimeType,
+        mimeType: finalAudioMimeType,
+        audioText: finalAudioText,
+        shareUrl: buildShareUrl(finalAudioText),
         useBrowserFallback: false,
-        voiceSource: synth.audioBase64 ? synth.voiceSource : 'none',
+        voiceSource: finalAudioBase64 ? finalVoiceSource : 'none',
         isQuotaError,
         ...(synth.ttsError ? {ttsError: synth.ttsError} : {}),
       });
@@ -4547,7 +5816,7 @@ REGRAS OBRIGATÓRIAS:
         const indexPath = path.resolve(__dirname, 'index.html');
         const template = fs.readFileSync(indexPath, 'utf-8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, template);
-        const baseUrl = resolvePublicBaseUrl(req);
+        const baseUrl = resolveOfficialDomainUrl(req);
         res
           .status(200)
           .set({'Content-Type': 'text/html; charset=utf-8'})
@@ -4562,7 +5831,7 @@ REGRAS OBRIGATÓRIAS:
     app.get('*', (req: Request, res: Response) => {
       const indexFile = path.join(distPath, 'index.html');
       if (fs.existsSync(indexFile)) {
-        const baseUrl = resolvePublicBaseUrl(req);
+        const baseUrl = resolveOfficialDomainUrl(req);
         const html = applyAppUrlToHtml(fs.readFileSync(indexFile, 'utf8'), baseUrl);
         res.type('text/html; charset=utf-8').send(html);
       } else {
@@ -4573,6 +5842,12 @@ REGRAS OBRIGATÓRIAS:
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Chamada Mágica do Papai Noel running on http://0.0.0.0:${PORT}`);
+
+    // Lightweight self keep-alive ping every 4 minutes to avoid cold-start sleep
+    const keepAliveTimer = setInterval(() => {
+      fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => undefined);
+    }, 4 * 60 * 1000);
+    keepAliveTimer.unref();
   });
 }
 

@@ -97,17 +97,13 @@ function resolveCardDomainLabel(publicAppUrl?: string, shareUrl?: string): strin
     }
   }
 
-  for (const candidate of candidates) {
-    const host = extractBaseDomainFromUrl(candidate);
-    if (host) {
-      return host;
+  if (typeof window !== 'undefined' && window.location.origin) {
+    const winHost = extractBaseDomainFromUrl(window.location.origin) || window.location.hostname || '';
+    if (winHost && !isInternalPreviewHostname(winHost)) {
+      return winHost;
     }
   }
-
-  if (typeof window !== 'undefined' && window.location.origin) {
-    return extractBaseDomainFromUrl(window.location.origin) || window.location.hostname || 'Polo Norte';
-  }
-  return 'Polo Norte';
+  return 'noelchama.com.br';
 }
 
 function truncateMiddle(text: string, maxLength: number): string {

@@ -1,7 +1,21 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {AlertTriangle, Camera, CameraOff, Loader2, Mic, PhoneOff, RotateCcw} from 'lucide-react';
+import {
+  AlertTriangle,
+  Camera,
+  CameraOff,
+  Loader2,
+  Mic,
+  PhoneOff,
+  RotateCcw,
+  SwitchCamera,
+} from 'lucide-react';
 import {CallConfig, ChatTurn, PLANS, PreparedCallMedia, SantaVideoState} from '../types';
-import {playSantaAudio, stopCurrentSantaVoice} from '../utils/audioEngine';
+import {
+  isSantaAudioPlaying,
+  playSantaAudio,
+  stopCurrentSantaVoice,
+  stopSantaAudioWithFade,
+} from '../utils/audioEngine';
 
 type CallPhase = 'waiting-greeting' | 'hello' | 'conversation' | 'farewell' | 'ending';
 
@@ -50,6 +64,54 @@ function normalizeAudioBankSlug(name: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
+function isQuotaOrRateLimitError(message?: string | null): boolean {
+  if (!message) return false;
+  return /429|resource_exhausted|quota|rate\s*limit|too many requests|limite/i.test(message);
+}
+
+// Última linha anti-silêncio quando nem TTS nem banco em disco estão disponíveis
+function buildSoftChimeWavBase64(durationSec = 1.6): string {
+  const sampleRate = 24000;
+  const totalSamples = Math.floor(sampleRate * durationSec);
+  const buffer = new ArrayBuffer(44 + totalSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + totalSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, totalSamples * 2, true);
+
+  const notes = [523.25, 659.25, 783.99, 1046.5];
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    let sample = 0;
+    notes.forEach((freq, idx) => {
+      const start = idx * 0.24;
+      if (t >= start) {
+        const dt = t - start;
+        const env = Math.exp(-dt * 4.2) * Math.min(1, dt / 0.015);
+        sample += Math.sin(2 * Math.PI * freq * dt) * env * 0.14;
+      }
+    });
+    const clamped = Math.max(-0.9, Math.min(0.9, sample));
+    view.setInt16(44 + i * 2, Math.round(clamped * 32767), true);
+  }
+  return arrayBufferToBase64(buffer);
+}
+
 async function fetchStaticBankClip(
   candidates: Array<{url: string; mimeType: string}>,
   signal?: AbortSignal
@@ -83,6 +145,9 @@ interface VideoCallScreenProps {
   prepareError?: string | null;
   onRetryGreeting?: () => void;
   onRequestCameraStream?: () => Promise<void> | void;
+  cameraUnavailable?: boolean;
+  cameraFacingMode?: 'user' | 'environment';
+  onToggleCameraFacing?: () => void;
   helloVideoRef: React.RefObject<HTMLVideoElement | null>;
   listeningVideoRef: React.RefObject<HTMLVideoElement | null>;
   talkingVideoRef: React.RefObject<HTMLVideoElement | null>;
@@ -161,6 +226,17 @@ function getFallbackFarewell(farewellType: CallConfig['farewellType'], childName
   }
 }
 
+function pickLocalReplyFallback(childName: string, turnCount: number): string {
+  const safeName = childName.trim() || 'pequeno amigo';
+  const pool = [
+    `Ho ho ho! Que alegria ouvir isso, ${safeName}! Continue assim que o Polo Norte está bem orgulhoso!`,
+    `Nossa, ${safeName}! Os duendes estão anotando tudo aqui na oficina! Me conte mais um segredo de Natal!`,
+    `Que maravilha, ${safeName}! O Rodolfo até balançou os guizos ouvindo você! E qual seu maior desejo?`,
+    `Ho ho ho! Gostei demais de saber disso, ${safeName}! O Papai Noel está sempre torcendo por você!`,
+  ];
+  return pool[turnCount % pool.length];
+}
+
 export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   config,
   preparedMedia,
@@ -170,6 +246,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   prepareError = null,
   onRetryGreeting,
   onRequestCameraStream,
+  cameraUnavailable = false,
+  cameraFacingMode = 'user',
+  onToggleCameraFacing,
   helloVideoRef,
   listeningVideoRef,
   talkingVideoRef,
@@ -179,6 +258,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 }) => {
   const plan = PLANS.find((p) => p.id === config.planId) || PLANS[2];
   const farewellThresholdSeconds = config.planId === '15s' ? 3 : 6;
+  const listeningIdleCapMs = plan.interactive ? 8000 : 2000;
 
   const [callPhase, setCallPhase] = useState<CallPhase>('waiting-greeting');
   const [timeLeft, setTimeLeft] = useState<number>(plan.durationSeconds);
@@ -186,9 +266,11 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const [helloVideoFailed, setHelloVideoFailed] = useState<boolean>(false);
   const helloVideoFailedRef = useRef<boolean>(false);
   const [isAudioPlaying, setIsAudioPlaying] = useState<boolean>(false);
+  const [hasFirstAudioPlayed, setHasFirstAudioPlayed] = useState<boolean>(false);
   const [pipReady, setPipReady] = useState(false);
   const [pipVideoState, setPipVideoState] = useState<'waiting' | 'playing' | 'ended'>('waiting');
   const [isPipTrackUnavailable, setIsPipTrackUnavailable] = useState<boolean>(true);
+  const [showMotionlessHint, setShowMotionlessHint] = useState<boolean>(false);
   const [greetingError, setGreetingError] = useState<string | null>(null);
   const [isBgRetryingGreeting, setIsBgRetryingGreeting] = useState<boolean>(false);
   const [retryNonce, setRetryNonce] = useState<number>(0);
@@ -196,18 +278,27 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const [isHoldingMic, setIsHoldingMic] = useState(false);
   const [isSendingReply, setIsSendingReply] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [farewellAudioEnded, setFarewellAudioEnded] = useState(false);
+  const [isFarewellFrozen, setIsFarewellFrozen] = useState(false);
+  const [showSpeakCloserHint, setShowSpeakCloserHint] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
 
   const [activeBuffer, setActiveBuffer] = useState<'A' | 'B'>('A');
   const [slotASrc, setSlotASrc] = useState<string>(SANTA_VIDEO_SOURCES.hello);
-  const [slotBSrc, setSlotBSrc] = useState<string>(SANTA_VIDEO_SOURCES.talking);
+  const [slotBSrc, setSlotBSrc] = useState<string>(SANTA_VIDEO_SOURCES.goodbye);
+  const [transitionDurationMs, setTransitionDurationMs] = useState<number>(700);
+  const [eagerVideoProgress, setEagerVideoProgress] = useState<number>(0);
+  const [eagerVideosReady, setEagerVideosReady] = useState<boolean>(false);
 
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
   const activeBufferRef = useRef<'A' | 'B'>('A');
   const slotASrcRef = useRef<string>(SANTA_VIDEO_SOURCES.hello);
-  const slotBSrcRef = useRef<string>(SANTA_VIDEO_SOURCES.talking);
+  const slotBSrcRef = useRef<string>(SANTA_VIDEO_SOURCES.goodbye);
   const transitionTokenRef = useRef<number>(0);
-  const preloadedVideosRef = useRef<HTMLVideoElement[]>([]);
+  const lastLoopSwapAtRef = useRef<number>(0);
+  const videoBlobUrlsRef = useRef<Partial<Record<SantaVideoState, string>>>({});
+  const onDemandLoadedStatesRef = useRef<Set<SantaVideoState>>(new Set());
 
   const childCamRef = useRef<HTMLVideoElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -225,6 +316,15 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const callPhaseRef = useRef<CallPhase>('waiting-greeting');
   const helloStartedRef = useRef(false);
   const greetingStartedRef = useRef(false);
+  const hasFirstAudioPlayedRef = useRef(false);
+  const act1AudioEndedRef = useRef(false);
+  const act1AudioEndedAtMsRef = useRef<number>(0);
+  const act1AudioStartedAtMsRef = useRef<number>(0);
+  const act1DurationMsRef = useRef<number>(0);
+  const act2AudioEndedRef = useRef(false);
+  const act2AudioEndedAtMsRef = useRef<number>(0);
+  const act2AudioStartedAtMsRef = useRef<number>(0);
+  const act2DurationMsRef = useRef<number>(0);
   const bridgeTriggeredRef = useRef(false);
   const hasInteractiveTurnRef = useRef(false);
   const farewellTriggeredRef = useRef(false);
@@ -234,7 +334,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 
   const countdownIntervalRef = useRef<number | null>(null);
   const safetyEndTimeoutRef = useRef<number | null>(null);
+  const farewellPostEndTimeoutRef = useRef<number | null>(null);
   const helloTimeoutRef = useRef<number | null>(null);
+  const listeningIdleCapTimeoutRef = useRef<number | null>(null);
   const greetingFallbackTimeoutRef = useRef<number | null>(null);
   const bgGreetingRetryTimeoutRef = useRef<number | null>(null);
   const bgRetryCountRef = useRef<number>(0);
@@ -242,8 +344,18 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const statusNoticeTimeoutRef = useRef<number | null>(null);
   const silentFarewellTimeoutRef = useRef<number | null>(null);
   const speechRestartTimeoutRef = useRef<number | null>(null);
+  const speechNoResultTimeoutRef = useRef<number | null>(null);
+  const speakCloserHintTimeoutRef = useRef<number | null>(null);
+  const speechSixSecRetryCountRef = useRef<number>(0);
+  const suppressSpeechAutoEndRef = useRef<boolean>(false);
+  const genericReplyIdxRef = useRef<number>(0);
+  const micLevelAnimRef = useRef<number | null>(null);
+  const micLevelBoostRef = useRef<number>(0);
+  const micAnalyserCleanupRef = useRef<(() => void) | null>(null);
   const replyAbortTimeoutRef = useRef<number | null>(null);
+  const replyThinkingCapTimeoutRef = useRef<number | null>(null);
   const replyAbortControllerRef = useRef<AbortController | null>(null);
+  const silentRetryAbortRef = useRef<AbortController | null>(null);
   const farewellAbortTimeoutRef = useRef<number | null>(null);
   const farewellAbortControllerRef = useRef<AbortController | null>(null);
   const stopHoldRecordingRef = useRef<() => void>(() => undefined);
@@ -258,6 +370,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const pendingMicReleaseRef = useRef(false);
   const callEndedCalledRef = useRef(false);
   const historyRef = useRef<ChatTurn[]>([]);
+  const replyTurnSeqRef = useRef<number>(0);
   const mountedRef = useRef(true);
   const preparedMediaRef = useRef<PreparedCallMediaWithActs | null>(
     preparedMedia as PreparedCallMediaWithActs | null
@@ -267,6 +380,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const pausedElapsedMsRef = useRef<number>(0);
   const lastCameraRequestAtRef = useRef<number>(0);
   const startWebSpeechListeningRef = useRef<() => void>(() => undefined);
+  const prevPiPSampleRef = useRef<Uint8ClampedArray | null>(null);
+  const motionlessSecondsRef = useRef<number>(0);
 
   useEffect(() => {
     preparedMediaRef.current = preparedMedia as PreparedCallMediaWithActs | null;
@@ -283,34 +398,106 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     };
   }, []);
 
-  // TASK 2.5: Pré-carregar todos os 4 vídeos no mount para evitar delay na troca A/B
+  // TASK T5: Pré-carregamento progressivo APENAS de hello + goodbye com barra de progresso (talking/listening sob demanda)
   useEffect(() => {
-    const urls = Object.values(SANTA_VIDEO_SOURCES);
-    const preloaded = urls.map((url) => {
-      const vid = document.createElement('video');
-      vid.preload = 'auto';
-      vid.muted = true;
-      vid.playsInline = true;
-      vid.src = url;
+    let cancelled = false;
+    const abortController = new AbortController();
+    const eagerTargets: Array<{state: SantaVideoState; url: string}> = [
+      {state: 'hello', url: SANTA_VIDEO_SOURCES.hello},
+      {state: 'goodbye', url: SANTA_VIDEO_SOURCES.goodbye},
+    ];
+
+    const perClipLoaded: Record<string, number> = {hello: 0, goodbye: 0};
+    const perClipTotal: Record<string, number> = {hello: 0, goodbye: 0};
+
+    const updateProgress = () => {
+      if (cancelled || !mountedRef.current) return;
+      const totalLoaded = perClipLoaded.hello + perClipLoaded.goodbye;
+      const totalExpected =
+        (perClipTotal.hello || 2_000_000) + (perClipTotal.goodbye || 2_000_000);
+      const pct = Math.max(
+        5,
+        Math.min(99, Math.round((totalLoaded / Math.max(1, totalExpected)) * 100))
+      );
+      setEagerVideoProgress(pct);
+    };
+
+    const fetchWithProgress = async (state: SantaVideoState, url: string) => {
       try {
-        vid.load();
+        const res = await fetch(url, {signal: abortController.signal});
+        if (!res.ok) return;
+        const contentLen = Number(res.headers.get('content-length') || 0);
+        if (contentLen > 0) {
+          perClipTotal[state] = contentLen;
+        }
+        if (!res.body) {
+          const blob = await res.blob();
+          if (cancelled) return;
+          const objectUrl = URL.createObjectURL(blob);
+          videoBlobUrlsRef.current[state] = objectUrl;
+          perClipLoaded[state] = blob.size || perClipTotal[state] || 1;
+          perClipTotal[state] = blob.size || perClipTotal[state] || 1;
+          updateProgress();
+          return;
+        }
+        const reader = res.body.getReader();
+        const chunks: BlobPart[] = [];
+        let received = 0;
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          if (cancelled) return;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            perClipLoaded[state] = received;
+            if (!perClipTotal[state] || received > perClipTotal[state]) {
+              perClipTotal[state] = Math.max(perClipTotal[state], received);
+            }
+            updateProgress();
+          }
+        }
+        if (cancelled) return;
+        const blob = new Blob(chunks, {type: res.headers.get('content-type') || 'video/mp4'});
+        const objectUrl = URL.createObjectURL(blob);
+        videoBlobUrlsRef.current[state] = objectUrl;
+        perClipLoaded[state] = blob.size;
+        perClipTotal[state] = blob.size;
       } catch {
-        // Ignore preload error
+        // Fallback transparentemente para URL direta caso stream falhe
       }
-      return vid;
+    };
+
+    void Promise.all(eagerTargets.map((item) => fetchWithProgress(item.state, item.url))).then(() => {
+      if (cancelled || !mountedRef.current) return;
+      setEagerVideoProgress(100);
+      setEagerVideosReady(true);
+      const resolvedHello = videoBlobUrlsRef.current.hello || SANTA_VIDEO_SOURCES.hello;
+      const resolvedGoodbye = videoBlobUrlsRef.current.goodbye || SANTA_VIDEO_SOURCES.goodbye;
+      if (slotASrcRef.current === SANTA_VIDEO_SOURCES.hello) {
+        slotASrcRef.current = resolvedHello;
+        setSlotASrc(resolvedHello);
+      }
+      if (slotBSrcRef.current === SANTA_VIDEO_SOURCES.goodbye) {
+        slotBSrcRef.current = resolvedGoodbye;
+        setSlotBSrc(resolvedGoodbye);
+      }
     });
-    preloadedVideosRef.current = preloaded;
 
     return () => {
-      preloaded.forEach((vid) => {
-        vid.removeAttribute('src');
-        try {
-          vid.load();
-        } catch {
-          // Ignore cleanup error
+      cancelled = true;
+      abortController.abort();
+      Object.values(videoBlobUrlsRef.current).forEach((blobUrl) => {
+        if (blobUrl) {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            // Ignore revoke errors
+          }
         }
       });
-      preloadedVideosRef.current = [];
+      videoBlobUrlsRef.current = {};
+      onDemandLoadedStatesRef.current.clear();
     };
   }, []);
 
@@ -444,6 +631,71 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     };
   }, [frontCameraStream, isCallActive, requestNewCameraStreamIfNeeded]);
 
+  // TASK 4.8: Detector de câmera parada (> 5s sem movimento no PiP) -> exibe dica discreta
+  useEffect(() => {
+    const canSample =
+      isCallActive &&
+      pipReady &&
+      Boolean(frontCameraStream) &&
+      !isPipTrackUnavailable &&
+      pipVideoState !== 'ended';
+
+    if (!canSample) {
+      prevPiPSampleRef.current = null;
+      motionlessSecondsRef.current = 0;
+      setShowMotionlessHint(false);
+      return;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 32;
+    canvas.height = 24;
+    const ctx = canvas.getContext('2d', {willReadFrequently: true});
+    if (!ctx) return;
+
+    const timer = window.setInterval(() => {
+      const videoEl = childCamRef.current;
+      if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+        return;
+      }
+      try {
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        const frame = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        const prev = prevPiPSampleRef.current;
+        if (prev && prev.length === frame.length) {
+          let totalDiff = 0;
+          const samples = frame.length / 4;
+          for (let i = 0; i < frame.length; i += 4) {
+            totalDiff +=
+              (Math.abs(frame[i] - prev[i]) +
+                Math.abs(frame[i + 1] - prev[i + 1]) +
+                Math.abs(frame[i + 2] - prev[i + 2])) /
+              3;
+          }
+          const avgDiff = totalDiff / Math.max(1, samples);
+          if (avgDiff < 2.2) {
+            motionlessSecondsRef.current += 1;
+            if (motionlessSecondsRef.current >= 5 && mountedRef.current) {
+              setShowMotionlessHint(true);
+            }
+          } else {
+            motionlessSecondsRef.current = 0;
+            if (mountedRef.current) {
+              setShowMotionlessHint(false);
+            }
+          }
+        }
+        prevPiPSampleRef.current = new Uint8ClampedArray(frame);
+      } catch {
+        // Ignore cross-origin/frame read error
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [frontCameraStream, isCallActive, isPipTrackUnavailable, pipReady, pipVideoState]);
+
   const showTemporaryNotice = useCallback((message: string, durationMs = 2400) => {
     if (!mountedRef.current) return;
     if (statusNoticeTimeoutRef.current !== null) {
@@ -484,10 +736,28 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     isGateTalkingRef.current = false;
   }, []);
 
+  const clearSpeechNoResultTimers = useCallback(() => {
+    if (speechNoResultTimeoutRef.current !== null) {
+      window.clearTimeout(speechNoResultTimeoutRef.current);
+      speechNoResultTimeoutRef.current = null;
+    }
+    if (speakCloserHintTimeoutRef.current !== null) {
+      window.clearTimeout(speakCloserHintTimeoutRef.current);
+      speakCloserHintTimeoutRef.current = null;
+    }
+    if (mountedRef.current) {
+      setShowSpeakCloserHint(false);
+    }
+  }, []);
+
   const stopSpeechRecognition = useCallback(() => {
     if (speechRestartTimeoutRef.current !== null) {
       window.clearTimeout(speechRestartTimeoutRef.current);
       speechRestartTimeoutRef.current = null;
+    }
+    if (speechNoResultTimeoutRef.current !== null) {
+      window.clearTimeout(speechNoResultTimeoutRef.current);
+      speechNoResultTimeoutRef.current = null;
     }
     if (holdStopTimeoutRef.current !== null) {
       window.clearTimeout(holdStopTimeoutRef.current);
@@ -534,6 +804,54 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     }
   }, []);
 
+  const clearListeningIdleCapTimeout = useCallback(() => {
+    if (listeningIdleCapTimeoutRef.current !== null) {
+      window.clearTimeout(listeningIdleCapTimeoutRef.current);
+      listeningIdleCapTimeoutRef.current = null;
+    }
+  }, []);
+
+  const schedulePostAudioListeningToIdle = useCallback(() => {
+    clearListeningIdleCapTimeout();
+    listeningIdleCapTimeoutRef.current = window.setTimeout(() => {
+      listeningIdleCapTimeoutRef.current = null;
+      if (
+        !mountedRef.current ||
+        farewellTriggeredRef.current ||
+        callEndedCalledRef.current ||
+        callPhaseRef.current !== 'conversation' ||
+        isAudioPlayingRef.current ||
+        isHoldingMicRef.current ||
+        isSendingReplyRef.current
+      ) {
+        return;
+      }
+      // TASK 4.3: após teto de listening (2s não-interativo / 8s interativo), crossfade para talking loop (sorriso idle)
+      setVideoState('talking');
+    }, listeningIdleCapMs);
+  }, [clearListeningIdleCapTimeout, listeningIdleCapMs]);
+
+  const awaitHelloVideoPlay = useCallback(async () => {
+    if (helloVideoFailedRef.current) return;
+    const activeEl = activeBufferRef.current === 'A' ? videoARef.current : videoBRef.current;
+    if (!activeEl) return;
+    try {
+      activeEl.currentTime = 0;
+    } catch {
+      // Ignore seek errors before ready
+    }
+    try {
+      await Promise.race([
+        activeEl.play().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 450);
+        }),
+      ]);
+    } catch {
+      // Ignore play race failures
+    }
+  }, []);
+
   const cleanupAllDevices = useCallback(() => {
     if (countdownIntervalRef.current !== null) {
       window.clearInterval(countdownIntervalRef.current);
@@ -543,10 +861,15 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       window.clearTimeout(safetyEndTimeoutRef.current);
       safetyEndTimeoutRef.current = null;
     }
+    if (farewellPostEndTimeoutRef.current !== null) {
+      window.clearTimeout(farewellPostEndTimeoutRef.current);
+      farewellPostEndTimeoutRef.current = null;
+    }
     if (helloTimeoutRef.current !== null) {
       window.clearTimeout(helloTimeoutRef.current);
       helloTimeoutRef.current = null;
     }
+    clearListeningIdleCapTimeout();
     if (greetingFallbackTimeoutRef.current !== null) {
       window.clearTimeout(greetingFallbackTimeoutRef.current);
       greetingFallbackTimeoutRef.current = null;
@@ -575,6 +898,17 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       window.clearTimeout(speechRestartTimeoutRef.current);
       speechRestartTimeoutRef.current = null;
     }
+    clearSpeechNoResultTimers();
+    speechSixSecRetryCountRef.current = 0;
+    suppressSpeechAutoEndRef.current = false;
+    if (micLevelAnimRef.current !== null) {
+      window.cancelAnimationFrame(micLevelAnimRef.current);
+      micLevelAnimRef.current = null;
+    }
+    if (micAnalyserCleanupRef.current) {
+      micAnalyserCleanupRef.current();
+      micAnalyserCleanupRef.current = null;
+    }
     if (holdStopTimeoutRef.current !== null) {
       window.clearTimeout(holdStopTimeoutRef.current);
       holdStopTimeoutRef.current = null;
@@ -587,6 +921,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       window.clearTimeout(replyAbortTimeoutRef.current);
       replyAbortTimeoutRef.current = null;
     }
+    if (replyThinkingCapTimeoutRef.current !== null) {
+      window.clearTimeout(replyThinkingCapTimeoutRef.current);
+      replyThinkingCapTimeoutRef.current = null;
+    }
     if (replyAbortControllerRef.current) {
       try {
         replyAbortControllerRef.current.abort();
@@ -594,6 +932,14 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         // Ignore
       }
       replyAbortControllerRef.current = null;
+    }
+    if (silentRetryAbortRef.current) {
+      try {
+        silentRetryAbortRef.current.abort();
+      } catch {
+        // Ignore
+      }
+      silentRetryAbortRef.current = null;
     }
     if (farewellAbortTimeoutRef.current !== null) {
       window.clearTimeout(farewellAbortTimeoutRef.current);
@@ -608,6 +954,21 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       farewellAbortControllerRef.current = null;
     }
 
+    hasFirstAudioPlayedRef.current = false;
+    act1AudioEndedRef.current = false;
+    act1AudioEndedAtMsRef.current = 0;
+    act1AudioStartedAtMsRef.current = 0;
+    act1DurationMsRef.current = 0;
+    act2AudioEndedRef.current = false;
+    act2AudioEndedAtMsRef.current = 0;
+    act2AudioStartedAtMsRef.current = 0;
+    act2DurationMsRef.current = 0;
+    if (mountedRef.current) {
+      setHasFirstAudioPlayed(false);
+      setFarewellAudioEnded(false);
+      setIsFarewellFrozen(false);
+      setMicLevel(0);
+    }
     setAudioPlayingState(false);
     resetSpeechGate();
     isSendingReplyRef.current = false;
@@ -619,7 +980,14 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       micStreamRef.current.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
     }
-  }, [resetSpeechGate, setAudioPlayingState, stopMediaRecorderIfActive, stopSpeechRecognition]);
+  }, [
+    clearListeningIdleCapTimeout,
+    clearSpeechNoResultTimers,
+    resetSpeechGate,
+    setAudioPlayingState,
+    stopMediaRecorderIfActive,
+    stopSpeechRecognition,
+  ]);
 
   const finishCallSafely = useCallback(() => {
     if (callEndedCalledRef.current || !mountedRef.current) return;
@@ -660,30 +1028,127 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     }, 180);
   }, [farewellThresholdSeconds, plan.interactive]);
 
-  const effectiveVideoState: SantaVideoState =
-    videoState === 'hello' && helloVideoFailed ? 'talking' : videoState;
-  const desiredVideoSrc = SANTA_VIDEO_SOURCES[effectiveVideoState];
+  // TASK 5.3: Guarded state setter — once in farewell/ending, NEVER leave santa-goodbye.mp4
+  const updateVideoStateSafe = useCallback((next: SantaVideoState) => {
+    if (
+      (farewellTriggeredRef.current ||
+        callPhaseRef.current === 'farewell' ||
+        callPhaseRef.current === 'ending') &&
+      next !== 'goodbye'
+    ) {
+      return;
+    }
+    setVideoState(next);
+  }, []);
 
-  // TASK 2.5: Controlador de crossfade A/B entre os 4 clipes sem afetar o áudio
+  const freezeFarewellLastFrame = useCallback(() => {
+    farewellAudioFinishedRef.current = true;
+    if (mountedRef.current) {
+      setFarewellAudioEnded(true);
+      setIsFarewellFrozen(true);
+    }
+    [videoARef.current, videoBRef.current].forEach((el) => {
+      if (!el) return;
+      el.loop = false;
+      try {
+        el.pause();
+        if (Number.isFinite(el.duration) && el.duration > 0.1) {
+          el.currentTime = Math.max(0, el.duration - 0.04);
+        }
+      } catch {
+        // Ignore seek/pause failures before metadata
+      }
+    });
+  }, []);
+
+  const effectiveVideoState: SantaVideoState =
+    farewellTriggeredRef.current || callPhase === 'farewell' || callPhase === 'ending'
+      ? 'goodbye'
+      : videoState === 'hello' && helloVideoFailed
+        ? 'talking'
+        : videoState;
+  const resolvedHelloSrc = videoBlobUrlsRef.current.hello || SANTA_VIDEO_SOURCES.hello;
+  const resolvedGoodbyeSrc = videoBlobUrlsRef.current.goodbye || SANTA_VIDEO_SOURCES.goodbye;
+  const desiredVideoSrc =
+    effectiveVideoState === 'hello'
+      ? resolvedHelloSrc
+      : effectiveVideoState === 'goodbye'
+        ? resolvedGoodbyeSrc
+        : videoBlobUrlsRef.current[effectiveVideoState] || SANTA_VIDEO_SOURCES[effectiveVideoState];
+
+  // Carrega talking/listening apenas sob demanda quando entram em cena pela primeira vez
+  useEffect(() => {
+    if (!isCallActive) return;
+    if (effectiveVideoState === 'talking' || effectiveVideoState === 'listening') {
+      onDemandLoadedStatesRef.current.add(effectiveVideoState);
+    }
+  }, [effectiveVideoState, isCallActive]);
+
+  // TASK T5: Self-crossfade suave de 300ms no loop do próprio clipe (evita salto seco no fim do loop)
+  const triggerLoopSelfCrossfade = useCallback(
+    (sourceUrl: string) => {
+      if (!isCallActive || isFarewellFrozen || !mountedRef.current) return;
+      const now = Date.now();
+      if (now - lastLoopSwapAtRef.current < 800) return;
+      lastLoopSwapAtRef.current = now;
+
+      const currentBuf = activeBufferRef.current;
+      const nextBuf: 'A' | 'B' = currentBuf === 'A' ? 'B' : 'A';
+      const token = ++transitionTokenRef.current;
+      setTransitionDurationMs(300);
+
+      if (nextBuf === 'A') {
+        slotASrcRef.current = sourceUrl;
+        setSlotASrc(sourceUrl);
+      } else {
+        slotBSrcRef.current = sourceUrl;
+        setSlotBSrc(sourceUrl);
+      }
+
+      const targetRate = effectiveVideoState === 'talking' && isAudioPlayingRef.current ? 1.05 : 1.0;
+      window.requestAnimationFrame(() => {
+        if (!mountedRef.current || transitionTokenRef.current !== token || isFarewellFrozen) return;
+        const nextEl = nextBuf === 'A' ? videoARef.current : videoBRef.current;
+        if (!nextEl) return;
+        try {
+          nextEl.currentTime = 0;
+        } catch {
+          // Ignore seek error before ready
+        }
+        nextEl.playbackRate = targetRate;
+        nextEl.play().catch(() => undefined);
+        activeBufferRef.current = nextBuf;
+        setActiveBuffer(nextBuf);
+      });
+    },
+    [effectiveVideoState, isCallActive, isFarewellFrozen]
+  );
+
+  // TASK 2.5, 5.6 & T5: Controlador de crossfade A/B de 700ms com scale 1.03->1.0 sem afetar o áudio
   useEffect(() => {
     if (!isCallActive) {
       transitionTokenRef.current += 1;
       activeBufferRef.current = 'A';
       setActiveBuffer('A');
-      slotASrcRef.current = SANTA_VIDEO_SOURCES.hello;
-      slotBSrcRef.current = SANTA_VIDEO_SOURCES.talking;
-      setSlotASrc(SANTA_VIDEO_SOURCES.hello);
-      setSlotBSrc(SANTA_VIDEO_SOURCES.talking);
+      setTransitionDurationMs(700);
+      slotASrcRef.current = resolvedHelloSrc;
+      slotBSrcRef.current = resolvedGoodbyeSrc;
+      setSlotASrc(resolvedHelloSrc);
+      setSlotBSrc(resolvedGoodbyeSrc);
+      return;
+    }
+
+    if (isFarewellFrozen && effectiveVideoState === 'goodbye') {
       return;
     }
 
     const currentBuf = activeBufferRef.current;
     const currentSrc = currentBuf === 'A' ? slotASrcRef.current : slotBSrcRef.current;
     const currentEl = currentBuf === 'A' ? videoARef.current : videoBRef.current;
-    const targetRate = effectiveVideoState === 'talking' ? 1.05 : 1.0;
+    const targetRate = effectiveVideoState === 'talking' && isAudioPlayingRef.current ? 1.05 : 1.0;
 
     if (currentSrc === desiredVideoSrc) {
-      if (currentEl) {
+      if (currentEl && !isFarewellFrozen) {
         currentEl.playbackRate = targetRate;
         currentEl.play().catch(() => undefined);
       }
@@ -692,6 +1157,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 
     const nextBuf: 'A' | 'B' = currentBuf === 'A' ? 'B' : 'A';
     const token = ++transitionTokenRef.current;
+    setTransitionDurationMs(700);
 
     if (nextBuf === 'A') {
       slotASrcRef.current = desiredVideoSrc;
@@ -716,7 +1182,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         safetyTimer = null;
       }
       const nextEl = nextBuf === 'A' ? videoARef.current : videoBRef.current;
-      if (nextEl) {
+      if (nextEl && !isFarewellFrozen) {
         nextEl.playbackRate = targetRate;
         nextEl.play().catch(() => undefined);
       }
@@ -744,7 +1210,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           // Ignore seek errors before metadata
         }
       }
-      nextEl.play().catch(() => undefined);
+      if (!isFarewellFrozen) {
+        nextEl.play().catch(() => undefined);
+      }
 
       if (nextEl.readyState >= 2) {
         commitSwap();
@@ -765,7 +1233,13 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         boundEl.removeEventListener('canplay', handleReady);
       }
     };
-  }, [desiredVideoSrc, effectiveVideoState, isCallActive]);
+  }, [desiredVideoSrc, effectiveVideoState, isCallActive, isFarewellFrozen, resolvedGoodbyeSrc, resolvedHelloSrc]);
+
+  useEffect(() => {
+    const activeEl = activeBuffer === 'A' ? videoARef.current : videoBRef.current;
+    if (!activeEl) return;
+    activeEl.playbackRate = effectiveVideoState === 'talking' && isAudioPlaying ? 1.05 : 1.0;
+  }, [activeBuffer, effectiveVideoState, isAudioPlaying]);
 
   /**
    * Gate com memória (EMA + histerese + hold de 400ms):
@@ -773,32 +1247,35 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
    * - Entra em 'talking' se EMA > 0.08
    * - Só volta para 'listening' se EMA < 0.03 E o último valor > 0.08 foi há > 400ms
    */
-  const syncConversationVideoByVolume = useCallback((vol: number) => {
-    const now = performance.now();
-    const ema =
-      speechEmaRef.current * SPEECH_EMA_PREV_WEIGHT + vol * SPEECH_EMA_CURR_WEIGHT;
-    speechEmaRef.current = ema;
+  const syncConversationVideoByVolume = useCallback(
+    (vol: number) => {
+      const now = performance.now();
+      const ema =
+        speechEmaRef.current * SPEECH_EMA_PREV_WEIGHT + vol * SPEECH_EMA_CURR_WEIGHT;
+      speechEmaRef.current = ema;
 
-    if (ema > SPEECH_ENTER_TALKING_THRESHOLD) {
-      lastAboveThresholdAtRef.current = now;
-      isGateTalkingRef.current = true;
-    } else if (
-      ema < SPEECH_EXIT_LISTENING_THRESHOLD &&
-      now - lastAboveThresholdAtRef.current > SPEECH_HOLD_MS
-    ) {
-      isGateTalkingRef.current = false;
-    }
+      if (ema > SPEECH_ENTER_TALKING_THRESHOLD) {
+        lastAboveThresholdAtRef.current = now;
+        isGateTalkingRef.current = true;
+      } else if (
+        ema < SPEECH_EXIT_LISTENING_THRESHOLD &&
+        now - lastAboveThresholdAtRef.current > SPEECH_HOLD_MS
+      ) {
+        isGateTalkingRef.current = false;
+      }
 
-    if (
-      !mountedRef.current ||
-      farewellTriggeredRef.current ||
-      callPhaseRef.current !== 'conversation'
-    ) {
-      return;
-    }
+      if (
+        !mountedRef.current ||
+        farewellTriggeredRef.current ||
+        callPhaseRef.current !== 'conversation'
+      ) {
+        return;
+      }
 
-    setVideoState(isGateTalkingRef.current ? 'talking' : 'listening');
-  }, []);
+      updateVideoStateSafe(isGateTalkingRef.current ? 'talking' : 'listening');
+    },
+    [updateVideoStateSafe]
+  );
 
   const beginHelloPhase = useCallback(() => {
     if (
@@ -820,6 +1297,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     setCallPhase('hello');
     setVideoState('hello');
 
+    // TASK 4.3: clip hello em loop durante a saudação com teto de 6000ms, depois crossfade para talking
     helloTimeoutRef.current = window.setTimeout(() => {
       helloTimeoutRef.current = null;
       if (
@@ -833,10 +1311,14 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       }
       callPhaseRef.current = 'conversation';
       setCallPhase('conversation');
-      const shouldTalk = isAudioPlayingRef.current && isGateTalkingRef.current;
-      setVideoState(shouldTalk ? 'talking' : 'listening');
-    }, 3500);
-  }, []);
+      if (isAudioPlayingRef.current) {
+        updateVideoStateSafe('talking');
+      } else {
+        updateVideoStateSafe('listening');
+        schedulePostAudioListeningToIdle();
+      }
+    }, 6000);
+  }, [schedulePostAudioListeningToIdle, updateVideoStateSafe]);
 
   const triggerBridgePhase = useCallback(async () => {
     if (
@@ -849,6 +1331,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       return;
     }
     bridgeTriggeredRef.current = true;
+    act2AudioEndedRef.current = false;
+    act2AudioEndedAtMsRef.current = 0;
+    act2AudioStartedAtMsRef.current = Date.now();
+    act2DurationMsRef.current = 0;
 
     if (helloTimeoutRef.current !== null) {
       window.clearTimeout(helloTimeoutRef.current);
@@ -872,6 +1358,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       if (bankFallback) {
         bridgeAudioBase64 = bankFallback.audioBase64;
         bridgeAudioMimeType = bankFallback.audioMimeType;
+      } else {
+        bridgeAudioBase64 = buildSoftChimeWavBase64(1.4);
+        bridgeAudioMimeType = 'audio/wav';
       }
     }
 
@@ -883,13 +1372,6 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       historyRef.current.push({role: 'santa', text: bridgeText});
     }
 
-    if (!bridgeAudioBase64) {
-      showTemporaryNotice('Sinal fraco no Polo Norte...', 2400);
-      setVideoState('listening');
-      scheduleAutoSpeechListening();
-      return;
-    }
-
     clearStatusNotice();
     await playSantaAudio({
       audioBase64: bridgeAudioBase64,
@@ -897,17 +1379,25 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       fallbackText: '',
       useBrowserFallback: false,
       disableBrowserFallback: true,
-      onStart: () => {
+      queueIfPlaying: true,
+      onStart: (meta) => {
         if (farewellTriggeredRef.current || !mountedRef.current) return;
+        act2AudioStartedAtMsRef.current = Date.now();
+        act2DurationMsRef.current = meta?.durationMs ?? 0;
+        clearListeningIdleCapTimeout();
+        clearSpeechNoResultTimers();
+        speechSixSecRetryCountRef.current = 0;
         setAudioPlayingState(true);
         lastAboveThresholdAtRef.current = performance.now();
         isGateTalkingRef.current = true;
         if (callPhaseRef.current === 'conversation') {
-          setVideoState('talking');
+          updateVideoStateSafe('talking');
         }
       },
       onAudioVolume: syncConversationVideoByVolume,
       onEnd: () => {
+        act2AudioEndedRef.current = true;
+        act2AudioEndedAtMsRef.current = Date.now();
         setAudioPlayingState(false);
         resetSpeechGate();
         if (
@@ -917,23 +1407,39 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           mountedRef.current
         ) {
           if (callPhaseRef.current === 'conversation') {
-            setVideoState('listening');
+            updateVideoStateSafe('listening');
+            schedulePostAudioListeningToIdle();
           }
           scheduleAutoSpeechListening();
         }
       },
     });
   }, [
+    clearListeningIdleCapTimeout,
+    clearSpeechNoResultTimers,
     clearStatusNotice,
     config.planId,
     resetSpeechGate,
     scheduleAutoSpeechListening,
+    schedulePostAudioListeningToIdle,
     setAudioPlayingState,
-    showTemporaryNotice,
     syncConversationVideoByVolume,
+    updateVideoStateSafe,
   ]);
 
   const triggerFarewellPhase = useCallback(async () => {
+    clearListeningIdleCapTimeout();
+    clearSpeechNoResultTimers();
+    // TASK 5.3: Ao entrar em 'farewell', travar vídeo em santa-goodbye.mp4 até fim da chamada
+    setVideoState('goodbye');
+
+    // TASK 5.1 & T2: Se houver áudio tocando ao entrar no farewell, faz fade-out 250ms antes do farewell
+    await stopSantaAudioWithFade(250);
+    setAudioPlayingState(false);
+    resetSpeechGate();
+
+    if (!mountedRef.current || callEndedCalledRef.current) return;
+
     const currentPrepared = preparedMediaRef.current;
     const farewellText =
       currentPrepared?.farewellText || getFallbackFarewell(config.farewellType, config.childName);
@@ -961,6 +1467,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           },
           signal: controller.signal,
           body: JSON.stringify({
+            planId: config.planId,
             childName: config.childName,
             farewellType: config.farewellType,
             farewellText,
@@ -979,7 +1486,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             data.voiceSource || (farewellAudioBase64 ? 'gemini-tts' : 'none');
         }
       } catch {
-        // Segue para banco estático ou silêncio
+        // Segue para banco estático
       } finally {
         if (farewellAbortTimeoutRef.current !== null) {
           window.clearTimeout(farewellAbortTimeoutRef.current);
@@ -991,9 +1498,11 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       }
     }
 
-    // Sem-robô global: se ainda estiver sem áudio, tenta clipe estático do banco
+    // TASK T3: Fallback de despedida aceita despedida_generica OU mamae/duendes/renas/carta
     if (!farewellAudioBase64) {
       const bankFallback = await fetchStaticBankClip([
+        {url: `/audio/bank/despedida_${config.farewellType}.wav`, mimeType: 'audio/wav'},
+        {url: `/audio/bank/despedida_${config.farewellType}.mp3`, mimeType: 'audio/mpeg'},
         {url: '/audio/bank/despedida_generica.wav', mimeType: 'audio/wav'},
         {url: '/audio/bank/despedida_generica.mp3', mimeType: 'audio/mpeg'},
       ]);
@@ -1001,6 +1510,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         farewellAudioBase64 = bankFallback.audioBase64;
         farewellAudioMimeType = bankFallback.audioMimeType;
         farewellVoiceSource = 'audio-bank';
+      } else {
+        farewellAudioBase64 = buildSoftChimeWavBase64(1.6);
+        farewellAudioMimeType = 'audio/wav';
+        farewellVoiceSource = 'chime-fallback';
       }
     }
 
@@ -1010,21 +1523,32 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 
     if (!mountedRef.current || callEndedCalledRef.current) return;
 
-    // Se não houver áudio real nem clipe do banco, mantém silêncio + badge sem speechSynthesis
-    if (!farewellAudioBase64) {
-      showTemporaryNotice('Papai Noel se despedindo · Feliz Natal!', 0);
-      if (silentFarewellTimeoutRef.current !== null) {
-        window.clearTimeout(silentFarewellTimeoutRef.current);
+    const completeFarewellOnEnd = () => {
+      if (!mountedRef.current || callEndedCalledRef.current) return;
+      setAudioPlayingState(false);
+      if (safetyEndTimeoutRef.current !== null) {
+        window.clearTimeout(safetyEndTimeoutRef.current);
+        safetyEndTimeoutRef.current = null;
       }
-      silentFarewellTimeoutRef.current = window.setTimeout(() => {
-        silentFarewellTimeoutRef.current = null;
-        farewellAudioFinishedRef.current = true;
-        if (timerReachedZeroRef.current) {
-          finishCallSafely();
-        }
-      }, 2500);
-      return;
+      // TASK T2 & 5.3: video.pause() (freeze último frame) + badge "Feliz Natal!" apenas no onEnd do farewell
+      freezeFarewellLastFrame();
+      if (farewellPostEndTimeoutRef.current !== null) {
+        window.clearTimeout(farewellPostEndTimeoutRef.current);
+      }
+      farewellPostEndTimeoutRef.current = window.setTimeout(() => {
+        farewellPostEndTimeoutRef.current = null;
+        finishCallSafely();
+      }, 900);
+    };
+
+    // Segurança máxima se algum navegador mobile não disparar onEnd da despedida
+    if (safetyEndTimeoutRef.current !== null) {
+      window.clearTimeout(safetyEndTimeoutRef.current);
     }
+    safetyEndTimeoutRef.current = window.setTimeout(() => {
+      safetyEndTimeoutRef.current = null;
+      completeFarewellOnEnd();
+    }, 10500);
 
     clearStatusNotice();
     await playSantaAudio({
@@ -1033,25 +1557,27 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       fallbackText: '',
       useBrowserFallback: false,
       disableBrowserFallback: true,
+      queueIfPlaying: true,
       onStart: () => {
+        setVideoState('goodbye');
         setAudioPlayingState(true);
       },
       onEnd: () => {
-        setAudioPlayingState(false);
-        farewellAudioFinishedRef.current = true;
-        if (timerReachedZeroRef.current) {
-          finishCallSafely();
-        }
+        completeFarewellOnEnd();
       },
     });
   }, [
+    clearListeningIdleCapTimeout,
+    clearSpeechNoResultTimers,
     clearStatusNotice,
     config.childName,
     config.farewellType,
+    config.planId,
     entitlementToken,
     finishCallSafely,
+    freezeFarewellLastFrame,
+    resetSpeechGate,
     setAudioPlayingState,
-    showTemporaryNotice,
   ]);
 
   const sendChildTurnToGemini = useCallback(
@@ -1069,6 +1595,138 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       hasInteractiveTurnRef.current = true;
       isSendingReplyRef.current = true;
       setIsSendingReply(true);
+      clearListeningIdleCapTimeout();
+      clearSpeechNoResultTimers();
+
+      const turnSeq = ++replyTurnSeqRef.current;
+      let turnHandledByFallback = false;
+
+      const triggerLocalReplyFallback = async (allowSilentRetry: boolean) => {
+        if (turnHandledByFallback || isCallInterrupted()) return;
+        turnHandledByFallback = true;
+
+        if (replyThinkingCapTimeoutRef.current !== null) {
+          window.clearTimeout(replyThinkingCapTimeoutRef.current);
+          replyThinkingCapTimeoutRef.current = null;
+        }
+        isSendingReplyRef.current = false;
+        if (mountedRef.current) {
+          setIsSendingReply(false);
+        }
+
+        // TASK T3: Replies de fallback vêm SEMPRE do BANCO em disco (reply_fallback_1 / reply_fallback_2 alternados)
+        const primarySlot = (genericReplyIdxRef.current % 2) + 1;
+        const secondarySlot = primarySlot === 1 ? 2 : 1;
+        genericReplyIdxRef.current += 1;
+
+        const fallbackPhrase = pickLocalReplyFallback(config.childName, turnSeq);
+        historyRef.current.push({role: 'santa', text: fallbackPhrase});
+
+        let selectedClip: {audioBase64: string; audioMimeType: string} | null = null;
+        const bankClip = await fetchStaticBankClip([
+          {url: `/audio/bank/reply_fallback_${primarySlot}.wav`, mimeType: 'audio/wav'},
+          {url: `/audio/bank/reply_fallback_${secondarySlot}.wav`, mimeType: 'audio/wav'},
+          {url: '/audio/bank/resposta_generica.wav', mimeType: 'audio/wav'},
+          {url: '/audio/bank/resposta_generica.mp3', mimeType: 'audio/mpeg'},
+          {url: '/audio/bank/ponte_generica.wav', mimeType: 'audio/wav'},
+          {url: '/audio/bank/ponte_generica.mp3', mimeType: 'audio/mpeg'},
+        ]);
+        if (bankClip) {
+          selectedClip = {
+            audioBase64: bankClip.audioBase64,
+            audioMimeType: bankClip.audioMimeType,
+          };
+        } else {
+          selectedClip = {
+            audioBase64: buildSoftChimeWavBase64(1.4),
+            audioMimeType: 'audio/wav',
+          };
+        }
+
+        if (isCallInterrupted()) return;
+
+        clearStatusNotice();
+        await playSantaAudio({
+          audioBase64: selectedClip.audioBase64,
+          audioMimeType: selectedClip.audioMimeType,
+          fallbackText: '',
+          useBrowserFallback: false,
+          disableBrowserFallback: true,
+          queueIfPlaying: true,
+          onStart: () => {
+            if (isCallInterrupted()) return;
+            clearListeningIdleCapTimeout();
+            clearSpeechNoResultTimers();
+            speechSixSecRetryCountRef.current = 0;
+            setAudioPlayingState(true);
+            lastAboveThresholdAtRef.current = performance.now();
+            isGateTalkingRef.current = true;
+            if (callPhaseRef.current === 'conversation') {
+              updateVideoStateSafe('talking');
+            }
+          },
+          onAudioVolume: syncConversationVideoByVolume,
+          onEnd: () => {
+            setAudioPlayingState(false);
+            resetSpeechGate();
+            if (!isCallInterrupted()) {
+              if (callPhaseRef.current === 'conversation') {
+                updateVideoStateSafe('listening');
+                schedulePostAudioListeningToIdle();
+              }
+              scheduleAutoSpeechListening();
+            }
+          },
+        });
+
+        // Silent background retry (keeps server session warm without interrupting call or duplicating audio)
+        if (allowSilentRetry && !isCallInterrupted()) {
+          if (silentRetryAbortRef.current) {
+            try {
+              silentRetryAbortRef.current.abort();
+            } catch {
+              // Ignore
+            }
+          }
+          const bgController = new AbortController();
+          silentRetryAbortRef.current = bgController;
+          void fetch('/api/santa/reply', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(entitlementToken ? {Authorization: `Bearer ${entitlementToken}`} : {}),
+            },
+            signal: bgController.signal,
+            body: JSON.stringify({
+              ...payload,
+              childName: config.childName,
+              childAge: config.childAge,
+              praise: config.praise,
+              advice: config.advice,
+              history: historyRef.current,
+              ...(entitlementToken ? {token: entitlementToken} : {}),
+            }),
+          })
+            .then(() => undefined)
+            .catch(() => undefined);
+        }
+      };
+
+      // TASK 5.4: Teto de 2600ms -> dispara imediatamente um WAV pré-gerado (sempre < 3s sem áudio)
+      if (replyThinkingCapTimeoutRef.current !== null) {
+        window.clearTimeout(replyThinkingCapTimeoutRef.current);
+      }
+      replyThinkingCapTimeoutRef.current = window.setTimeout(() => {
+        replyThinkingCapTimeoutRef.current = null;
+        if (!turnHandledByFallback && !isCallInterrupted()) {
+          try {
+            replyAbortControllerRef.current?.abort();
+          } catch {
+            // Ignore
+          }
+          void triggerLocalReplyFallback(true);
+        }
+      }, 2600);
 
       const controller = new AbortController();
       replyAbortControllerRef.current = controller;
@@ -1093,7 +1751,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           }),
         });
         if (!res.ok) {
-          throw new Error('Erro ao responder.');
+          throw new Error('Falha ao obter resposta.');
         }
 
         interface ReplyStreamChunk {
@@ -1115,7 +1773,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           while (true) {
             const {value, done} = await reader.read();
             if (done) break;
-            if (isCallInterrupted()) {
+            if (isCallInterrupted() || turnHandledByFallback) {
               try {
                 await reader.cancel();
               } catch {
@@ -1158,15 +1816,12 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           }
         }
 
-        // Trava de corrida: se já entrou em 'farewell' ou 'ending', NÃO pode chamar playSantaAudio
-        if (isCallInterrupted()) {
-          console.info('[VideoCallScreen] Reply atrasado ignorado porque chamada já entrou em farewell/ending.');
+        if (isCallInterrupted() || turnHandledByFallback) {
           return;
         }
 
         const replyText =
-          finalData.replyText ||
-          `Que maravilha, ${config.childName || 'pequeno amigo'}... me conte mais!`;
+          finalData.replyText || pickLocalReplyFallback(config.childName, turnSeq);
 
         if (finalData.transcript) {
           historyRef.current.push({role: 'child', text: finalData.transcript});
@@ -1190,17 +1845,25 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           }
         }
 
-        if (isCallInterrupted()) return;
+        if (isCallInterrupted() || turnHandledByFallback) return;
+
+        if (replyThinkingCapTimeoutRef.current !== null) {
+          window.clearTimeout(replyThinkingCapTimeoutRef.current);
+          replyThinkingCapTimeoutRef.current = null;
+        }
+        isSendingReplyRef.current = false;
+        if (mountedRef.current) {
+          setIsSendingReply(false);
+        }
 
         console.info(
           `[VideoCallScreen] Reply voiceSource: ${replyVoiceSource} (mime=${replyAudioMimeType || 'none'})`
         );
 
-        // Sem-robô global: se não houver áudio real nem clipe de banco, mantém silêncio + badge
         if (!replyAudioBase64) {
-          showTemporaryNotice('Sinal fraco no Polo Norte...', 2400);
           if (callPhaseRef.current === 'conversation') {
-            setVideoState('listening');
+            updateVideoStateSafe('listening');
+            schedulePostAudioListeningToIdle();
           }
           scheduleAutoSpeechListening();
           return;
@@ -1213,18 +1876,19 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           fallbackText: '',
           useBrowserFallback: false,
           disableBrowserFallback: true,
+          queueIfPlaying: true,
           onStart: () => {
             if (isCallInterrupted()) {
               return;
             }
+            clearListeningIdleCapTimeout();
+            clearSpeechNoResultTimers();
+            speechSixSecRetryCountRef.current = 0;
             setAudioPlayingState(true);
             lastAboveThresholdAtRef.current = performance.now();
             isGateTalkingRef.current = true;
-            if (talkingVideoRef.current) {
-              talkingVideoRef.current.playbackRate = 1.05;
-            }
             if (mountedRef.current && callPhaseRef.current === 'conversation') {
-              setVideoState('talking');
+              updateVideoStateSafe('talking');
             }
           },
           onAudioVolume: syncConversationVideoByVolume,
@@ -1233,26 +1897,25 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             resetSpeechGate();
             if (!isCallInterrupted()) {
               if (callPhaseRef.current === 'conversation') {
-                setVideoState('listening');
+                updateVideoStateSafe('listening');
+                schedulePostAudioListeningToIdle();
               }
               scheduleAutoSpeechListening();
             }
           },
         });
       } catch {
-        setAudioPlayingState(false);
-        resetSpeechGate();
-        if (!isCallInterrupted()) {
-          showTemporaryNotice('Sinal fraco no Polo Norte...', 2200);
-          if (callPhaseRef.current === 'conversation') {
-            setVideoState('listening');
-          }
-          scheduleAutoSpeechListening();
+        if (!isCallInterrupted() && !turnHandledByFallback) {
+          await triggerLocalReplyFallback(true);
         }
       } finally {
         if (replyAbortTimeoutRef.current !== null) {
           window.clearTimeout(replyAbortTimeoutRef.current);
           replyAbortTimeoutRef.current = null;
+        }
+        if (replyThinkingCapTimeoutRef.current !== null) {
+          window.clearTimeout(replyThinkingCapTimeoutRef.current);
+          replyThinkingCapTimeoutRef.current = null;
         }
         if (replyAbortControllerRef.current === controller) {
           replyAbortControllerRef.current = null;
@@ -1264,6 +1927,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       }
     },
     [
+      clearListeningIdleCapTimeout,
+      clearSpeechNoResultTimers,
       clearStatusNotice,
       config.advice,
       config.childAge,
@@ -1272,10 +1937,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       entitlementToken,
       resetSpeechGate,
       scheduleAutoSpeechListening,
+      schedulePostAudioListeningToIdle,
       setAudioPlayingState,
-      showTemporaryNotice,
       syncConversationVideoByVolume,
-      talkingVideoRef,
+      updateVideoStateSafe,
     ]
   );
 
@@ -1298,6 +1963,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     if (!SpeechCtor) return;
 
     stopSpeechRecognition();
+    suppressSpeechAutoEndRef.current = false;
 
     try {
       const recognition = new SpeechCtor();
@@ -1318,6 +1984,18 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           if (item.isFinal) hasFinal = true;
         }
         latestTranscript = combined.trim();
+        if (latestTranscript) {
+          // Speech detected -> clear 6s timeout/hint and animate mic meter
+          if (speechNoResultTimeoutRef.current !== null) {
+            window.clearTimeout(speechNoResultTimeoutRef.current);
+            speechNoResultTimeoutRef.current = null;
+          }
+          if (mountedRef.current) {
+            setShowSpeakCloserHint(false);
+          }
+          speechSixSecRetryCountRef.current = 0;
+          micLevelBoostRef.current = hasFinal ? 0.95 : 0.78;
+        }
         if (hasFinal) {
           finalTranscript = latestTranscript;
         }
@@ -1333,6 +2011,14 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       };
 
       recognition.onend = () => {
+        if (speechNoResultTimeoutRef.current !== null) {
+          window.clearTimeout(speechNoResultTimeoutRef.current);
+          speechNoResultTimeoutRef.current = null;
+        }
+        if (suppressSpeechAutoEndRef.current) {
+          suppressSpeechAutoEndRef.current = false;
+          return;
+        }
         if (recognitionModeRef.current !== 'auto') return;
         recognitionModeRef.current = null;
         recognitionRef.current = null;
@@ -1357,6 +2043,53 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       recognitionRef.current = recognition;
       recognition.start();
       setIsSpeechListening(true);
+
+      // TASK 5.4: Se SpeechRecognition não retornar em 6s, mostrar dica "Fale pertinho do celular" e reiniciar 1x
+      speechNoResultTimeoutRef.current = window.setTimeout(() => {
+        speechNoResultTimeoutRef.current = null;
+        if (
+          !mountedRef.current ||
+          farewellTriggeredRef.current ||
+          callPhaseRef.current === 'farewell' ||
+          callPhaseRef.current === 'ending' ||
+          isHoldingMicRef.current ||
+          isSendingReplyRef.current ||
+          isAudioPlayingRef.current ||
+          timeLeftRef.current <= farewellThresholdSeconds
+        ) {
+          return;
+        }
+
+        setShowSpeakCloserHint(true);
+        if (speakCloserHintTimeoutRef.current !== null) {
+          window.clearTimeout(speakCloserHintTimeoutRef.current);
+        }
+        speakCloserHintTimeoutRef.current = window.setTimeout(() => {
+          speakCloserHintTimeoutRef.current = null;
+          if (mountedRef.current) {
+            setShowSpeakCloserHint(false);
+          }
+        }, 4500);
+
+        if (speechSixSecRetryCountRef.current < 1) {
+          speechSixSecRetryCountRef.current += 1;
+          suppressSpeechAutoEndRef.current = true;
+          stopSpeechRecognition();
+          window.setTimeout(() => {
+            if (
+              mountedRef.current &&
+              !farewellTriggeredRef.current &&
+              callPhaseRef.current === 'conversation' &&
+              !isHoldingMicRef.current &&
+              !isSendingReplyRef.current &&
+              !isAudioPlayingRef.current &&
+              timeLeftRef.current > farewellThresholdSeconds
+            ) {
+              startWebSpeechListeningRef.current();
+            }
+          }, 80);
+        }
+      }, 6000);
     } catch {
       recognitionModeRef.current = null;
       recognitionRef.current = null;
@@ -1401,45 +2134,69 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         setTimeLeft(remainingSeconds);
       }
 
-      // ATO 2 (Bridge = conselho + pergunta do presente):
-      // - 15s: apenas atos 1 e 3
-      // - 30s: ~40% da duração (12s decorridos)
-      // - 60s / familia: T-20s se nenhum turno interativo ocorreu
+      // ATO 2 (Bridge):
+      // TASK T2: max(tempoDoPlano, fimAto1 + 300ms) usando duração decodificada real + onEnd
+      const act1ExpectedEndMs =
+        act1AudioStartedAtMsRef.current > 0 && act1DurationMsRef.current > 0
+          ? act1AudioStartedAtMsRef.current + Math.min(act1DurationMsRef.current, 15000)
+          : 0;
+      const isAct1FinishedWithGap =
+        act1AudioEndedRef.current &&
+        now - act1AudioEndedAtMsRef.current >= 300 &&
+        (act1ExpectedEndMs === 0 || now >= act1ExpectedEndMs + 300);
+
       if (
         config.planId !== '15s' &&
         !bridgeTriggeredRef.current &&
         !farewellTriggeredRef.current &&
         remainingSeconds > farewellThresholdSeconds &&
-        preparedMediaRef.current
+        preparedMediaRef.current &&
+        isAct1FinishedWithGap &&
+        !isAudioPlayingRef.current
       ) {
-        const shouldTrigger30s =
-          config.planId === '30s' &&
-          elapsedMs >= durationMs * 0.4 &&
-          (!isAudioPlayingRef.current || elapsedMs >= 15000);
+        const shouldTrigger30s = config.planId === '30s' && elapsedMs >= durationMs * 0.4;
 
         const shouldTriggerInteractive =
           (config.planId === '60s' || config.planId === 'familia') &&
           remainingSeconds <= 20 &&
           !hasInteractiveTurnRef.current &&
           !isSendingReplyRef.current &&
-          !isHoldingMicRef.current &&
-          (!isAudioPlayingRef.current || elapsedMs >= 43000);
+          !isHoldingMicRef.current;
 
         if (shouldTrigger30s || shouldTriggerInteractive) {
           void triggerBridgePhase();
         }
       }
 
-      // ATO 3 (Farewell) em T-6s (ou T-3s para 15s)
-      if (remainingSeconds <= farewellThresholdSeconds && !farewellTriggeredRef.current) {
+      // ATO 3 (Farewell):
+      // TASK T2: piso T-3s (15s) / T-6s (demais), iniciando em max(T-6/T-3, fimAto2 + 300ms) com fade 250ms
+      const act2ExpectedEndMs =
+        act2AudioStartedAtMsRef.current > 0 && act2DurationMsRef.current > 0
+          ? act2AudioStartedAtMsRef.current + Math.min(act2DurationMsRef.current, 12000)
+          : 0;
+      const isAct2FinishedWithGap =
+        !bridgeTriggeredRef.current ||
+        (act2AudioEndedRef.current &&
+          now - act2AudioEndedAtMsRef.current >= 300 &&
+          (act2ExpectedEndMs === 0 || now >= act2ExpectedEndMs + 300)) ||
+        (act2AudioStartedAtMsRef.current > 0 &&
+          now - act2AudioStartedAtMsRef.current >= Math.max(4500, act2DurationMsRef.current + 1200));
+
+      if (
+        remainingSeconds <= farewellThresholdSeconds &&
+        !farewellTriggeredRef.current &&
+        isAct2FinishedWithGap
+      ) {
         farewellTriggeredRef.current = true;
         callPhaseRef.current = 'farewell';
         setCallPhase('farewell');
+        setVideoState('goodbye');
 
         if (helloTimeoutRef.current !== null) {
           window.clearTimeout(helloTimeoutRef.current);
           helloTimeoutRef.current = null;
         }
+        clearListeningIdleCapTimeout();
         if (greetingFallbackTimeoutRef.current !== null) {
           window.clearTimeout(greetingFallbackTimeoutRef.current);
           greetingFallbackTimeoutRef.current = null;
@@ -1460,47 +2217,35 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           }
           replyAbortControllerRef.current = null;
         }
+        if (silentRetryAbortRef.current) {
+          try {
+            silentRetryAbortRef.current.abort();
+          } catch {
+            // Ignore
+          }
+          silentRetryAbortRef.current = null;
+        }
 
         stopSpeechRecognition();
         stopMediaRecorderIfActive(true);
-        stopCurrentSantaVoice();
-        setAudioPlayingState(false);
-        resetSpeechGate();
+        pauseWallClockTimer();
 
-        setVideoState('goodbye');
-
+        // triggerFarewellPhase aplica fade-out 250ms do áudio atual, toca despedida e encerra no onEnd
         void triggerFarewellPhase();
       }
 
-      // Encerramento ao zerar cronômetro
-      if (remainingSeconds === 0) {
+      // Se o relógio chegar a zero antes de o Ato 2 terminar, pausa apenas o relógio e aguarda farewell
+      if (remainingSeconds === 0 && farewellTriggeredRef.current) {
         pauseWallClockTimer();
         timerReachedZeroRef.current = true;
-        callPhaseRef.current = 'ending';
-        setCallPhase('ending');
-
-        if (farewellAudioFinishedRef.current) {
-          finishCallSafely();
-        } else {
-          if (safetyEndTimeoutRef.current !== null) {
-            window.clearTimeout(safetyEndTimeoutRef.current);
-          }
-          safetyEndTimeoutRef.current = window.setTimeout(() => {
-            safetyEndTimeoutRef.current = null;
-            farewellAudioFinishedRef.current = true;
-            finishCallSafely();
-          }, 7000);
-        }
       }
     }, 200);
   }, [
+    clearListeningIdleCapTimeout,
     config.planId,
     farewellThresholdSeconds,
-    finishCallSafely,
     pauseWallClockTimer,
     plan.durationSeconds,
-    resetSpeechGate,
-    setAudioPlayingState,
     stopMediaRecorderIfActive,
     stopSpeechRecognition,
     triggerBridgePhase,
@@ -1524,13 +2269,25 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         startWallClockTimer();
       }
 
+      await awaitHelloVideoPlay();
+      if (!mountedRef.current || farewellTriggeredRef.current || callEndedCalledRef.current) {
+        return;
+      }
+
       await playSantaAudio({
         audioBase64: genericClip.audioBase64,
         audioMimeType: genericClip.audioMimeType,
         fallbackText: '',
         useBrowserFallback: false,
         disableBrowserFallback: true,
-        onStart: () => {
+        queueIfPlaying: true,
+        onStart: (meta) => {
+          act1AudioStartedAtMsRef.current = Date.now();
+          act1DurationMsRef.current = meta?.durationMs ?? 0;
+          hasFirstAudioPlayedRef.current = true;
+          if (mountedRef.current) {
+            setHasFirstAudioPlayed(true);
+          }
           setAudioPlayingState(true);
           lastAboveThresholdAtRef.current = performance.now();
           isGateTalkingRef.current = true;
@@ -1538,6 +2295,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         },
         onAudioVolume: syncConversationVideoByVolume,
         onEnd: () => {
+          act1AudioEndedRef.current = true;
+          act1AudioEndedAtMsRef.current = Date.now();
           setAudioPlayingState(false);
           resetSpeechGate();
           if (
@@ -1546,8 +2305,17 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             callPhaseRef.current !== 'ending' &&
             mountedRef.current
           ) {
+            if (helloTimeoutRef.current !== null) {
+              window.clearTimeout(helloTimeoutRef.current);
+              helloTimeoutRef.current = null;
+            }
+            if (callPhaseRef.current === 'hello' || callPhaseRef.current === 'waiting-greeting') {
+              callPhaseRef.current = 'conversation';
+              setCallPhase('conversation');
+            }
             if (callPhaseRef.current === 'conversation') {
               setVideoState('listening');
+              schedulePostAudioListeningToIdle();
             }
             scheduleAutoSpeechListening();
           }
@@ -1555,10 +2323,12 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       });
     },
     [
+      awaitHelloVideoPlay,
       beginHelloPhase,
       clearStatusNotice,
       resetSpeechGate,
       scheduleAutoSpeechListening,
+      schedulePostAudioListeningToIdle,
       setAudioPlayingState,
       startWallClockTimer,
       syncConversationVideoByVolume,
@@ -1577,11 +2347,20 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       farewellAudioFinishedRef.current = false;
       timerReachedZeroRef.current = false;
       callEndedCalledRef.current = false;
+      act1AudioStartedAtMsRef.current = 0;
+      act1DurationMsRef.current = 0;
+      act2AudioEndedRef.current = false;
+      act2AudioEndedAtMsRef.current = 0;
+      act2AudioStartedAtMsRef.current = 0;
+      act2DurationMsRef.current = 0;
       timeLeftRef.current = plan.durationSeconds;
       callPhaseRef.current = 'waiting-greeting';
       setCallPhase('waiting-greeting');
       setGreetingError(null);
       setStatusNotice(null);
+      setFarewellAudioEnded(false);
+      setIsFarewellFrozen(false);
+      setShowSpeakCloserHint(false);
       setTimeLeft(plan.durationSeconds);
       setVideoState('hello');
       return;
@@ -1600,6 +2379,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     setCallPhase('waiting-greeting');
     setGreetingError(null);
     setStatusNotice(null);
+    setFarewellAudioEnded(false);
+    setIsFarewellFrozen(false);
+    setShowSpeakCloserHint(false);
+    speechSixSecRetryCountRef.current = 0;
     setTimeLeft(plan.durationSeconds);
     setVideoState('hello');
 
@@ -1749,6 +2532,15 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         return;
       }
 
+      if (isQuotaOrRateLimitError(prepareError)) {
+        await playGenericBankGreetingClip({
+          audioBase64: buildSoftChimeWavBase64(1.6),
+          audioMimeType: 'audio/wav',
+          url: 'local-chime-fallback',
+        });
+        return;
+      }
+
       pauseWallClockTimer();
       clearStatusNotice();
       setGreetingError(prepareError);
@@ -1813,6 +2605,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           greetingAudioBase64 = bankFallback.audioBase64;
           greetingAudioMimeType = bankFallback.audioMimeType;
           greetingVoiceSource = 'audio-bank';
+        } else if (isQuotaOrRateLimitError(preparedMedia.ttsError)) {
+          greetingAudioBase64 = buildSoftChimeWavBase64(1.6);
+          greetingAudioMimeType = 'audio/wav';
+          greetingVoiceSource = 'chime-fallback';
         }
       }
 
@@ -1824,7 +2620,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         `[VideoCallScreen] Greeting voiceSource: ${greetingVoiceSource} (mime=${greetingAudioMimeType || 'none'})`
       );
 
-      // Se greeting falhou E nenhum clipe estático (.mp3/.wav) existir, mostra card de erro com "Tentar novamente"
+      // Se greeting falhou (não-429) E nenhum clipe estático (.mp3/.wav) existir, mostra card de erro com "Tentar novamente"
       if (!greetingAudioBase64) {
         greetingStartedRef.current = false;
         pauseWallClockTimer();
@@ -1849,13 +2645,27 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       setIsBgRetryingGreeting(false);
       setGreetingError(null);
       clearStatusNotice();
+
+      // TASK 4.1: Áudio do Ato 1 só inicia após o await do play() do vídeo hello
+      await awaitHelloVideoPlay();
+      if (!mountedRef.current || farewellTriggeredRef.current || callEndedCalledRef.current) {
+        return;
+      }
+
       await playSantaAudio({
         audioBase64: greetingAudioBase64,
         audioMimeType: greetingAudioMimeType,
         fallbackText: '',
         useBrowserFallback: false,
         disableBrowserFallback: true,
-        onStart: () => {
+        queueIfPlaying: true,
+        onStart: (meta) => {
+          act1AudioStartedAtMsRef.current = Date.now();
+          act1DurationMsRef.current = meta?.durationMs ?? 0;
+          hasFirstAudioPlayedRef.current = true;
+          if (mountedRef.current) {
+            setHasFirstAudioPlayed(true);
+          }
           setAudioPlayingState(true);
           lastAboveThresholdAtRef.current = performance.now();
           isGateTalkingRef.current = true;
@@ -1863,6 +2673,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         },
         onAudioVolume: syncConversationVideoByVolume,
         onEnd: () => {
+          act1AudioEndedRef.current = true;
+          act1AudioEndedAtMsRef.current = Date.now();
           setAudioPlayingState(false);
           resetSpeechGate();
           if (
@@ -1871,8 +2683,17 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             callPhaseRef.current !== 'ending' &&
             mountedRef.current
           ) {
+            if (helloTimeoutRef.current !== null) {
+              window.clearTimeout(helloTimeoutRef.current);
+              helloTimeoutRef.current = null;
+            }
+            if (callPhaseRef.current === 'hello' || callPhaseRef.current === 'waiting-greeting') {
+              callPhaseRef.current = 'conversation';
+              setCallPhase('conversation');
+            }
             if (callPhaseRef.current === 'conversation') {
               setVideoState('listening');
+              schedulePostAudioListeningToIdle();
             }
             scheduleAutoSpeechListening();
           }
@@ -1880,6 +2701,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       });
     })();
   }, [
+    awaitHelloVideoPlay,
     beginHelloPhase,
     clearStatusNotice,
     config.childName,
@@ -1888,6 +2710,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     preparedMedia,
     resetSpeechGate,
     scheduleAutoSpeechListening,
+    schedulePostAudioListeningToIdle,
     setAudioPlayingState,
     startWallClockTimer,
     syncConversationVideoByVolume,
@@ -1957,6 +2780,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     setCallPhase('waiting-greeting');
     setGreetingError(null);
     setStatusNotice(null);
+    setFarewellAudioEnded(false);
+    setIsFarewellFrozen(false);
+    setShowSpeakCloserHint(false);
+    speechSixSecRetryCountRef.current = 0;
     setTimeLeft(plan.durationSeconds);
     setVideoState('hello');
     setRetryNonce((n) => n + 1);
@@ -2122,8 +2949,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const startHoldRecording = async () => {
     if (
       farewellTriggeredRef.current ||
+      callPhaseRef.current === 'waiting-greeting' ||
       callPhaseRef.current === 'farewell' ||
       callPhaseRef.current === 'ending' ||
+      !hasFirstAudioPlayedRef.current ||
       isSendingReplyRef.current ||
       isHoldingMicRef.current ||
       timeLeftRef.current <= farewellThresholdSeconds
@@ -2134,6 +2963,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     isHoldingMicRef.current = true;
     pendingMicReleaseRef.current = false;
     setIsHoldingMic(true);
+    clearListeningIdleCapTimeout();
 
     // Teto de 10s no hold do mic com auto-envio (stopHoldRecording automático)
     if (holdMaxDurationTimeoutRef.current !== null) {
@@ -2150,13 +2980,39 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       window.clearTimeout(helloTimeoutRef.current);
       helloTimeoutRef.current = null;
     }
-    if (callPhaseRef.current === 'hello' || callPhaseRef.current === 'waiting-greeting') {
+    if (callPhaseRef.current === 'hello') {
       callPhaseRef.current = 'conversation';
       setCallPhase('conversation');
     }
 
     stopSpeechRecognition();
-    stopCurrentSantaVoice();
+    if (isAudioPlayingRef.current || isSantaAudioPlaying()) {
+      await stopSantaAudioWithFade(250);
+      const latestPhase = callPhaseRef.current as CallPhase;
+      if (
+        pendingMicReleaseRef.current ||
+        farewellTriggeredRef.current ||
+        latestPhase === 'farewell' ||
+        latestPhase === 'ending' ||
+        !mountedRef.current ||
+        callEndedCalledRef.current
+      ) {
+        isHoldingMicRef.current = false;
+        if (mountedRef.current) {
+          setIsHoldingMic(false);
+        }
+        setAudioPlayingState(false);
+        resetSpeechGate();
+        if (!farewellTriggeredRef.current && latestPhase === 'conversation') {
+          setVideoState('listening');
+          schedulePostAudioListeningToIdle();
+          scheduleAutoSpeechListening();
+        }
+        return;
+      }
+    } else {
+      stopCurrentSantaVoice();
+    }
     setAudioPlayingState(false);
     resetSpeechGate();
     setVideoState('listening');
@@ -2239,19 +3095,90 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     finishCallSafely();
   };
 
+  const isFarewellVisualPhase = callPhase === 'farewell' || callPhase === 'ending';
+
   const isListeningBadge =
+    !isFarewellVisualPhase &&
     videoState === 'listening' &&
     !isAudioPlaying &&
     !isSendingReply &&
     !statusNotice &&
     !greetingError &&
-    callPhase !== 'farewell' &&
-    callPhase !== 'ending' &&
     (isHoldingMic || isSpeechListening || (plan.interactive && timeLeft > farewellThresholdSeconds));
 
-  const isFarewellVisualPhase = callPhase === 'farewell' || callPhase === 'ending';
+  // TASK 5.5: Live mic level meter effect (uses micStreamRef analyser when active, or speech boost/subtle breathing pulse)
+  useEffect(() => {
+    if (!isCallActive || !isListeningBadge || isFarewellVisualPhase) {
+      setMicLevel(0);
+      return;
+    }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+    let audioCtx: AudioContext | null = null;
+    let analyser: AnalyserNode | null = null;
+    let micSource: MediaStreamAudioSourceNode | null = null;
+    let freqData: Uint8Array<ArrayBuffer> | null = null;
+
+    const stream = micStreamRef.current;
+    if (stream && stream.getAudioTracks().length > 0 && typeof window !== 'undefined') {
+      try {
+        const AudioCtxCtor =
+          window.AudioContext ||
+          (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+        if (AudioCtxCtor) {
+          audioCtx = new AudioCtxCtor();
+          micSource = audioCtx.createMediaStreamSource(stream);
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 64;
+          micSource.connect(analyser);
+          freqData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+        }
+      } catch {
+        // Fallback to speech-boost meter below
+      }
+    }
+
+    const tick = (ts: number) => {
+      if (cancelled) return;
+      let level = 0;
+      if (analyser && freqData) {
+        analyser.getByteFrequencyData(freqData);
+        let sum = 0;
+        for (let i = 0; i < freqData.length; i++) {
+          sum += freqData[i];
+        }
+        level = Math.min(1, sum / Math.max(1, freqData.length * 140));
+      } else {
+        micLevelBoostRef.current = Math.max(0, micLevelBoostRef.current * 0.92);
+        const pulse = 0.22 + 0.16 * Math.sin(ts / 220);
+        level = Math.min(1, Math.max(pulse, micLevelBoostRef.current));
+      }
+      setMicLevel(level);
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      try {
+        micSource?.disconnect();
+        analyser?.disconnect();
+        if (audioCtx && audioCtx.state !== 'closed') {
+          void audioCtx.close();
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    };
+  }, [isCallActive, isFarewellVisualPhase, isHoldingMic, isListeningBadge]);
+
   const showPipOffPlaceholder =
     !frontCameraStream || isPipTrackUnavailable || pipVideoState === 'ended';
+  const hidePipGracefully = cameraUnavailable && !frontCameraStream;
+  const isMicWaitingGreeting = callPhase === 'waiting-greeting' || !hasFirstAudioPlayed;
+  const isMicDisabled = isSendingReply || isMicWaitingGreeting;
 
   return (
     <div
@@ -2270,30 +3197,65 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           />
         </div>
 
-        {/* TASK 2.5: Dois elementos <video> sobrepostos (videoA e videoB) com crossfade 500ms ease-in-out */}
+        {/* TASK T5: Barra de progresso de download dos vídeos essenciais (hello + goodbye) */}
+        {isCallActive && !eagerVideosReady && eagerVideoProgress < 100 && (
+          <div className="absolute inset-x-6 top-1/2 -translate-y-1/2 z-[15] flex flex-col items-center gap-2 pointer-events-none">
+            <div className="w-full max-w-xs rounded-2xl bg-black/75 backdrop-blur-md border border-[#D4AF37]/40 px-4 py-3 space-y-2 text-center shadow-2xl">
+              <p className="text-xs font-medium text-[#F5D97E]">
+                Carregando vídeo do Polo Norte... {eagerVideoProgress}%
+              </p>
+              <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-[#D4AF37] to-[#F5D97E] transition-all duration-150"
+                  style={{width: `${eagerVideoProgress}%`}}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TASK 2.5, 5.6 & T5: Dois elementos <video> com crossfade 700ms (troca) / 300ms (loop) + scale 1.03->1.0 */}
         <video
           ref={attachVideoARef}
           src={slotASrc}
           poster="/santa-avatar.png"
-          loop
+          loop={false}
           muted
           playsInline
-          autoPlay
+          autoPlay={!isFarewellFrozen}
           preload="auto"
+          onTimeUpdate={(e) => {
+            if (activeBufferRef.current !== 'A' || isFarewellFrozen) return;
+            const el = e.currentTarget;
+            if (Number.isFinite(el.duration) && el.duration > 0.7 && el.duration - el.currentTime <= 0.34) {
+              triggerLoopSelfCrossfade(slotASrcRef.current);
+            }
+          }}
+          onEnded={() => {
+            if (activeBufferRef.current === 'A' && !isFarewellFrozen) {
+              triggerLoopSelfCrossfade(slotASrcRef.current);
+            }
+          }}
           onLoadedMetadata={(e) => {
-            e.currentTarget.playbackRate = slotASrc === SANTA_VIDEO_SOURCES.talking ? 1.05 : 1.0;
+            e.currentTarget.playbackRate =
+              effectiveVideoState === 'talking' && isAudioPlayingRef.current ? 1.05 : 1.0;
           }}
           onPlay={(e) => {
-            e.currentTarget.playbackRate = slotASrc === SANTA_VIDEO_SOURCES.talking ? 1.05 : 1.0;
+            e.currentTarget.playbackRate =
+              effectiveVideoState === 'talking' && isAudioPlayingRef.current ? 1.05 : 1.0;
           }}
           onError={() => {
-            if (slotASrcRef.current === SANTA_VIDEO_SOURCES.hello) {
+            if (slotASrcRef.current === resolvedHelloSrc || slotASrcRef.current === SANTA_VIDEO_SOURCES.hello) {
               helloVideoFailedRef.current = true;
               setHelloVideoFailed(true);
             }
           }}
-          style={{transition: 'opacity 500ms ease-in-out'}}
-          className={`absolute inset-0 w-full h-full object-cover scale-105 pointer-events-none ${
+          style={{
+            transition: `opacity ${transitionDurationMs}ms ease-in-out, transform ${transitionDurationMs}ms ease-in-out`,
+            transform: activeBuffer === 'A' ? 'scale(1)' : 'scale(1.03)',
+            filter: 'brightness(1.02)',
+          }}
+          className={`absolute inset-0 w-full h-full object-cover pointer-events-none ${
             activeBuffer === 'A' ? 'z-[12] opacity-100' : 'z-10 opacity-0'
           }`}
         />
@@ -2302,42 +3264,60 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           ref={attachVideoBRef}
           src={slotBSrc}
           poster="/santa-avatar.png"
-          loop
+          loop={false}
           muted
           playsInline
-          autoPlay
+          autoPlay={!isFarewellFrozen}
           preload="auto"
+          onTimeUpdate={(e) => {
+            if (activeBufferRef.current !== 'B' || isFarewellFrozen) return;
+            const el = e.currentTarget;
+            if (Number.isFinite(el.duration) && el.duration > 0.7 && el.duration - el.currentTime <= 0.34) {
+              triggerLoopSelfCrossfade(slotBSrcRef.current);
+            }
+          }}
+          onEnded={() => {
+            if (activeBufferRef.current === 'B' && !isFarewellFrozen) {
+              triggerLoopSelfCrossfade(slotBSrcRef.current);
+            }
+          }}
           onLoadedMetadata={(e) => {
-            e.currentTarget.playbackRate = slotBSrc === SANTA_VIDEO_SOURCES.talking ? 1.05 : 1.0;
+            e.currentTarget.playbackRate =
+              effectiveVideoState === 'talking' && isAudioPlayingRef.current ? 1.05 : 1.0;
           }}
           onPlay={(e) => {
-            e.currentTarget.playbackRate = slotBSrc === SANTA_VIDEO_SOURCES.talking ? 1.05 : 1.0;
+            e.currentTarget.playbackRate =
+              effectiveVideoState === 'talking' && isAudioPlayingRef.current ? 1.05 : 1.0;
           }}
           onError={() => {
-            if (slotBSrcRef.current === SANTA_VIDEO_SOURCES.hello) {
+            if (slotBSrcRef.current === resolvedHelloSrc || slotBSrcRef.current === SANTA_VIDEO_SOURCES.hello) {
               helloVideoFailedRef.current = true;
               setHelloVideoFailed(true);
             }
           }}
-          style={{transition: 'opacity 500ms ease-in-out'}}
-          className={`absolute inset-0 w-full h-full object-cover scale-105 pointer-events-none ${
+          style={{
+            transition: `opacity ${transitionDurationMs}ms ease-in-out, transform ${transitionDurationMs}ms ease-in-out`,
+            transform: activeBuffer === 'B' ? 'scale(1)' : 'scale(1.03)',
+            filter: 'brightness(1.02)',
+          }}
+          className={`absolute inset-0 w-full h-full object-cover pointer-events-none ${
             activeBuffer === 'B' ? 'z-[12] opacity-100' : 'z-10 opacity-0'
           }`}
         />
 
-        {/* Top Scrim + Timer (or "Feliz Natal!" on farewell) + Golden-Framed Child Front Camera PiP */}
+        {/* Top Scrim + Timer ("Feliz Natal!" only on farewell audio onEnd) + Golden-Framed Child Front Camera PiP */}
         <div className="absolute inset-x-0 top-0 z-20 pt-safe px-4 pt-4 pb-12 bg-gradient-to-b from-black/75 via-black/30 to-transparent flex items-start justify-between gap-3 pointer-events-none">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <span
                 className={`text-sm sm:text-base font-semibold tabular-nums px-2.5 py-1 rounded-lg bg-black/55 backdrop-blur-md border ${
-                  isFarewellVisualPhase || timeLeft <= farewellThresholdSeconds
+                  farewellAudioEnded || isFarewellVisualPhase || timeLeft <= farewellThresholdSeconds
                     ? 'border-[#D4AF37]/70 text-[#F5D97E]'
                     : 'border-white/15 text-white'
                 }`}
-                style={{fontFamily: isFarewellVisualPhase ? 'var(--font-display)' : 'var(--font-mono)'}}
+                style={{fontFamily: farewellAudioEnded ? 'var(--font-display)' : 'var(--font-mono)'}}
               >
-                {isFarewellVisualPhase ? 'Feliz Natal!' : formatTimer(timeLeft)}
+                {farewellAudioEnded ? 'Feliz Natal!' : formatTimer(timeLeft)}
               </span>
             </div>
             <p className="text-xs font-medium text-white/90 drop-shadow">
@@ -2345,58 +3325,80 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             </p>
           </div>
 
-          {/* TASK 2.4: Child Front Camera PiP with skeleton while !pipReady + 3s timeout */}
-          <div className="w-24 h-32 sm:w-28 sm:h-36 rounded-2xl p-[2px] bg-gradient-to-br from-[#FCE8A6] via-[#D4AF37] to-[#8C6812] shadow-[0_0_26px_rgba(212,175,55,0.45)] ring-1 ring-[#F5D97E]/40 shrink-0 relative">
-            <div className="w-full h-full rounded-[14px] overflow-hidden bg-[#13151C]/95 relative">
-              {frontCameraStream && (
-                <video
-                  ref={childCamRef}
-                  autoPlay
-                  muted
-                  playsInline
-                  onLoadedData={() => setPipReady(true)}
-                  onPlaying={() => {
-                    setPipVideoState('playing');
-                    setPipReady(true);
-                    const track = frontCameraStream.getVideoTracks()[0];
-                    if (track && track.readyState === 'live' && !track.muted && track.enabled) {
-                      setIsPipTrackUnavailable(false);
-                    }
-                  }}
-                  onWaiting={() => setPipVideoState('waiting')}
-                  onEnded={() => {
-                    setPipReady(false);
-                    setPipVideoState('ended');
-                    setIsPipTrackUnavailable(true);
-                    requestNewCameraStreamIfNeeded();
-                  }}
-                  className={`w-full h-full object-cover scale-x-[-1] transition-opacity duration-200 ${
-                    showPipOffPlaceholder || !pipReady ? 'opacity-0' : 'opacity-100'
-                  }`}
+          {/* TASK 2.4, 4.8 & T6: Child Camera PiP (oculta graciosamente se permissão for negada) */}
+          {!hidePipGracefully && (
+            <div className="w-24 h-32 sm:w-28 sm:h-36 rounded-2xl p-[2px] bg-gradient-to-br from-[#FCE8A6] via-[#D4AF37] to-[#8C6812] shadow-[0_0_26px_rgba(212,175,55,0.45)] ring-1 ring-[#F5D97E]/40 shrink-0 relative">
+              <div className="w-full h-full rounded-[14px] overflow-hidden bg-[#13151C]/95 relative">
+                {frontCameraStream && (
+                  <video
+                    ref={childCamRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    onLoadedData={() => setPipReady(true)}
+                    onPlaying={() => {
+                      setPipVideoState('playing');
+                      setPipReady(true);
+                      const track = frontCameraStream.getVideoTracks()[0];
+                      if (track && track.readyState === 'live' && !track.muted && track.enabled) {
+                        setIsPipTrackUnavailable(false);
+                      }
+                    }}
+                    onWaiting={() => setPipVideoState('waiting')}
+                    onEnded={() => {
+                      setPipReady(false);
+                      setPipVideoState('ended');
+                      setIsPipTrackUnavailable(true);
+                      requestNewCameraStreamIfNeeded();
+                    }}
+                    className={`w-full h-full object-cover transition-opacity duration-200 ${
+                      cameraFacingMode !== 'environment' ? 'scale-x-[-1]' : ''
+                    } ${showPipOffPlaceholder || !pipReady ? 'opacity-0' : 'opacity-100'}`}
+                  />
+                )}
+
+                {showPipOffPlaceholder && (
+                  <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center gap-1.5 text-[#C7C2B6] p-2 text-center bg-[#13151C]/95">
+                    <CameraOff className="w-5 h-5 text-[#D4AF37]/80" aria-hidden="true" />
+                    <span className="text-[11px] font-medium leading-tight text-[#E5E0D4]">
+                      Câmera desligada
+                    </span>
+                  </div>
+                )}
+
+                {!showPipOffPlaceholder && !pipReady && (
+                  <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1.5 bg-white/10 rounded-xl animate-pulse pointer-events-none">
+                    <Camera className="w-5 h-5 text-[#F5D97E]/80" aria-hidden="true" />
+                  </div>
+                )}
+
+                {onToggleCameraFacing && !showPipOffPlaceholder && (
+                  <button
+                    type="button"
+                    onClick={onToggleCameraFacing}
+                    aria-label="Alternar câmera frontal ou traseira"
+                    title="Virar câmera"
+                    className="pointer-events-auto absolute top-1.5 right-1.5 z-20 w-7 h-7 rounded-full bg-black/65 hover:bg-black/85 border border-white/25 text-white flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <SwitchCamera className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                )}
+
+                {showMotionlessHint && !showPipOffPlaceholder && pipReady && (
+                  <div className="absolute inset-x-1 bottom-1.5 z-20 px-1.5 py-0.5 rounded-md bg-black/75 border border-[#D4AF37]/40 text-center pointer-events-none">
+                    <span className="block text-[9px] font-medium leading-tight text-[#F5D97E]">
+                      Aponte a câmera para o rosto
+                    </span>
+                  </div>
+                )}
+
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0 pointer-events-none rounded-[14px] shadow-[inset_0_0_14px_rgba(212,175,55,0.28)]"
                 />
-              )}
-
-              {showPipOffPlaceholder && (
-                <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center gap-1.5 text-[#C7C2B6] p-2 text-center bg-[#13151C]/95">
-                  <CameraOff className="w-5 h-5 text-[#D4AF37]/80" aria-hidden="true" />
-                  <span className="text-[11px] font-medium leading-tight text-[#E5E0D4]">
-                    Câmera desligada
-                  </span>
-                </div>
-              )}
-
-              {!showPipOffPlaceholder && !pipReady && (
-                <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1.5 bg-white/10 rounded-xl animate-pulse pointer-events-none">
-                  <Camera className="w-5 h-5 text-[#F5D97E]/80" aria-hidden="true" />
-                </div>
-              )}
-
-              <div
-                aria-hidden="true"
-                className="absolute inset-0 pointer-events-none rounded-[14px] shadow-[inset_0_0_14px_rgba(212,175,55,0.28)]"
-              />
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* Greeting Error Card with Retry Action */}
@@ -2457,8 +3459,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         {/* Clean Bottom Scrim + pb-[env(safe-area-inset-bottom)] so Mic & Hang Up never hide behind mobile bars */}
         <div className="absolute inset-x-0 bottom-0 z-20 px-5 pt-12 pb-[calc(1rem+env(safe-area-inset-bottom))] bg-gradient-to-t from-black/90 via-black/55 to-transparent flex flex-col items-center gap-3">
           {/* Discreet Live State Indicator Only */}
-          <div className="min-h-[28px] flex items-center justify-center">
-            {statusNotice && (
+          <div className="min-h-[28px] flex flex-col items-center justify-center gap-1.5">
+            {statusNotice && !isFarewellVisualPhase && (
               <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-[#D4AF37]/40 text-xs font-medium text-[#F5D97E]">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4AF37]" aria-hidden="true" />
                 <span>{statusNotice}</span>
@@ -2472,30 +3474,57 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
               </span>
             )}
 
-            {!statusNotice && !greetingError && isAudioPlaying && (
+            {!statusNotice && !greetingError && !isFarewellVisualPhase && isAudioPlaying && (
               <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-[#D4AF37]/40 text-xs font-medium text-[#F5D97E]">
                 Papai Noel falando...
               </span>
             )}
 
-            {!statusNotice && !greetingError && isSendingReply && (
+            {!statusNotice && !greetingError && !isFarewellVisualPhase && isSendingReply && (
               <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-xs font-medium text-[#E5E7EB]">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D4AF37]" aria-hidden="true" />
-                <span>Papai Noel pensando...</span>
+                <span>Papai Noel está pensando...</span>
               </span>
             )}
 
-            {isListeningBadge && (
+            {!isFarewellVisualPhase && isListeningBadge && (
               <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-emerald-400/40 text-xs font-medium text-emerald-200">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
                 <span>Ouvindo...</span>
+                <span className="inline-flex items-end gap-[2px] h-3" aria-hidden="true">
+                  {[0.45, 0.75, 1, 0.6].map((weight, barIdx) => {
+                    const hPct = Math.round(Math.max(25, Math.min(100, micLevel * weight * 110)));
+                    return (
+                      <span
+                        key={barIdx}
+                        style={{height: `${hPct}%`}}
+                        className="w-[2.5px] rounded-full bg-emerald-400 transition-all duration-75"
+                      />
+                    );
+                  })}
+                </span>
+              </span>
+            )}
+
+            {!isFarewellVisualPhase && showSpeakCloserHint && plan.interactive && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/70 border border-[#D4AF37]/40 text-[11px] font-medium text-[#F5D97E]">
+                <span>Fale pertinho do celular</span>
               </span>
             )}
           </div>
 
-          {/* Interactive 60s Hybrid Mic Controls */}
-          {plan.interactive && timeLeft > farewellThresholdSeconds && !isFarewellVisualPhase && (
-            <div className="w-full max-w-xs flex flex-col items-center">
+          {/* Hang Up Button + 40px Circular Bottom-Right Mic Fallback (60s/familia only, hidden in farewell & 15s/30s) */}
+          <div className="relative w-full flex items-center justify-center">
+            <button
+              type="button"
+              onClick={handleHangUp}
+              aria-label="Encerrar chamada"
+              className="w-14 h-14 rounded-full bg-red-600 hover:bg-red-500 active:scale-95 text-white flex items-center justify-center shadow-[0_8px_24px_rgba(220,38,38,0.45)] transition-transform cursor-pointer"
+            >
+              <PhoneOff className="w-6 h-6" aria-hidden="true" />
+            </button>
+
+            {plan.interactive && timeLeft > farewellThresholdSeconds && !isFarewellVisualPhase && (
               <button
                 type="button"
                 onPointerDown={handlePointerMicDown}
@@ -2505,39 +3534,27 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
                 onTouchEnd={handleTouchMicEnd}
                 onTouchCancel={handleTouchMicEnd}
                 onContextMenu={(e) => e.preventDefault()}
-                disabled={isSendingReply}
-                className={`w-full min-h-[58px] px-6 rounded-2xl font-semibold text-base select-none touch-none flex items-center justify-center gap-3 transition-all shadow-lg cursor-pointer ${
-                  isHoldingMic
-                    ? 'bg-emerald-500 text-[#0B0C10] scale-[0.98] shadow-[0_0_28px_rgba(16,185,129,0.55)]'
-                    : isSendingReply
-                      ? 'bg-[#1D202A] text-[#D4AF37] border border-[#D4AF37]/40 cursor-wait'
-                      : 'bg-[#D4AF37] text-[#0B0C10] hover:bg-[#E5C454]'
+                disabled={isMicDisabled}
+                aria-label="Segurar para falar"
+                title="Segurar para falar"
+                className={`absolute right-0 bottom-2 w-10 h-10 rounded-full select-none touch-none flex items-center justify-center transition-all border shadow-md ${
+                  isMicWaitingGreeting
+                    ? 'bg-[#1D202A]/80 text-[#7E7A70] border-white/10 opacity-50 cursor-not-allowed'
+                    : isHoldingMic
+                      ? 'bg-emerald-500 text-[#0B0C10] border-emerald-300 scale-110 shadow-[0_0_20px_rgba(16,185,129,0.6)] cursor-pointer'
+                      : isSendingReply
+                        ? 'bg-[#1D202A] text-[#D4AF37] border-[#D4AF37]/40 cursor-wait'
+                        : 'bg-black/65 hover:bg-black/85 text-[#F5D97E] border-[#D4AF37]/45 cursor-pointer'
                 }`}
               >
                 {isSendingReply ? (
-                  <>
-                    <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
-                    <span>Aguarde...</span>
-                  </>
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                 ) : (
-                  <>
-                    <Mic className="w-5 h-5" aria-hidden="true" />
-                    <span>{isHoldingMic ? 'Ouvindo você... Solte para enviar' : 'Segurar para Falar'}</span>
-                  </>
+                  <Mic className="w-4 h-4" aria-hidden="true" />
                 )}
               </button>
-            </div>
-          )}
-
-          {/* Hang Up Button */}
-          <button
-            type="button"
-            onClick={handleHangUp}
-            aria-label="Encerrar chamada"
-            className="w-14 h-14 rounded-full bg-red-600 hover:bg-red-500 active:scale-95 text-white flex items-center justify-center shadow-[0_8px_24px_rgba(220,38,38,0.45)] transition-transform cursor-pointer"
-          >
-            <PhoneOff className="w-6 h-6" aria-hidden="true" />
-          </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

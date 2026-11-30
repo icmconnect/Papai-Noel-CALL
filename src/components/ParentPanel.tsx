@@ -4,13 +4,13 @@ import {
   Check,
   Copy,
   CreditCard,
-  ExternalLink,
   FolderHeart,
   KeyRound,
   Loader2,
   Lock,
   Mail,
   PhoneCall,
+  QrCode,
   Send,
   Sparkles,
   Volume2,
@@ -21,9 +21,12 @@ import {
   CallConfig,
   FAREWELL_OPTIONS,
   PLANS,
+  PayStatusResponse,
+  PixCreateResponse,
   PlanId,
   SavedMagicItem,
 } from '../types';
+import {playSantaAudio, stopSantaAudioWithFade, unlockAudioContext} from '../utils/audioEngine';
 
 interface ParentPanelProps {
   config: CallConfig;
@@ -40,11 +43,11 @@ interface ParentPanelProps {
   referrerId?: string | null;
   onOpenMyMagics?: () => void;
   onMagicLinkCreated?: (item: SavedMagicItem) => void;
+  onPaymentConfirmed?: (payload: {token: string; planId: PlanId}) => void;
   canUseDebugMode?: boolean;
   requiresAdminToken?: boolean;
   debugModeActive?: boolean;
   isTogglingDebug?: boolean;
-  debugMissingEnvVars?: string[];
   debugError?: string | null;
   onToggleDebugMode?: (
     enable: boolean,
@@ -54,6 +57,7 @@ interface ParentPanelProps {
 
 const ADMIN_TOKEN_SESSION_KEY = 'santa_admin_token';
 const PENDING_CHECKOUT_STORAGE_KEY = 'santa_pending_checkout';
+const LAST_PAYMENT_ID_STORAGE_KEY = 'santa_last_payment_id';
 
 function isPlanAuthorized(
   paidPlan: PlanId | null,
@@ -82,6 +86,65 @@ function isSafeHttpUrl(url: string | null | undefined): url is string {
   }
 }
 
+function normalizeAudioBankSlug(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function arrayBufferToBase64Local(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary);
+}
+
+function buildSoftPreviewBellWavBase64(): string {
+  const sampleRate = 24000;
+  const durationSec = 1.8;
+  const totalSamples = Math.floor(sampleRate * durationSec);
+  const buffer = new ArrayBuffer(44 + totalSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + totalSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, totalSamples * 2, true);
+  const notes = [523.25, 659.25, 783.99, 1046.5];
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    let sample = 0;
+    notes.forEach((freq, idx) => {
+      const start = idx * 0.25;
+      if (t >= start) {
+        const dt = t - start;
+        const env = Math.exp(-dt * 4) * Math.min(1, dt / 0.015);
+        sample += Math.sin(2 * Math.PI * freq * dt) * env * 0.14;
+      }
+    });
+    view.setInt16(44 + i * 2, Math.round(Math.max(-0.9, Math.min(0.9, sample)) * 32767), true);
+  }
+  return arrayBufferToBase64Local(buffer);
+}
+
 export const ParentPanel: React.FC<ParentPanelProps> = ({
   config,
   onChange,
@@ -97,11 +160,11 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
   referrerId,
   onOpenMyMagics,
   onMagicLinkCreated,
+  onPaymentConfirmed,
   canUseDebugMode: _canUseDebugMode = true,
   requiresAdminToken = true,
   debugModeActive = false,
   isTogglingDebug = false,
-  debugMissingEnvVars = [],
   debugError = null,
   onToggleDebugMode,
 }) => {
@@ -115,6 +178,99 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
   const [showAdminTokenModal, setShowAdminTokenModal] = useState(false);
   const [adminTokenInput, setAdminTokenInput] = useState('');
   const [modalTokenError, setModalTokenError] = useState<string | null>(null);
+
+  // Same-tab PIX & Card/Boleto Checkout Modal state
+  const [checkoutModalPlanId, setCheckoutModalPlanId] = useState<PlanId | null>(null);
+  const [pixParentName, setPixParentName] = useState<string>('');
+  const [pixParentEmail, setPixParentEmail] = useState<string>(config.parentEmail || '');
+  const [pixData, setPixData] = useState<PixCreateResponse | null>(null);
+  const [isCreatingPix, setIsCreatingPix] = useState<boolean>(false);
+  const [pixError, setPixError] = useState<string | null>(null);
+  const [copiedPixCode, setCopiedPixCode] = useState<boolean>(false);
+  const [isRedirectingCard, setIsRedirectingCard] = useState<boolean>(false);
+  const [isPreviewingVoice, setIsPreviewingVoice] = useState<boolean>(false);
+  const voicePreviewCapTimerRef = React.useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (voicePreviewCapTimerRef.current !== null) {
+        window.clearTimeout(voicePreviewCapTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handlePreviewSantaVoice = async () => {
+    if (isPreviewingVoice) {
+      if (voicePreviewCapTimerRef.current !== null) {
+        window.clearTimeout(voicePreviewCapTimerRef.current);
+        voicePreviewCapTimerRef.current = null;
+      }
+      await stopSantaAudioWithFade(200);
+      setIsPreviewingVoice(false);
+      return;
+    }
+
+    unlockAudioContext();
+    setIsPreviewingVoice(true);
+
+    const slug = normalizeAudioBankSlug(config.childName);
+    const candidates: Array<{url: string; mimeType: string}> = [];
+    if (slug) {
+      candidates.push(
+        {url: `/audio/bank/ola_${slug}.wav`, mimeType: 'audio/wav'},
+        {url: `/audio/bank/ola_${slug}.mp3`, mimeType: 'audio/mpeg'}
+      );
+    }
+    candidates.push(
+      {url: '/audio/bank/ola_generico.wav', mimeType: 'audio/wav'},
+      {url: '/audio/bank/ola_generico.mp3', mimeType: 'audio/mpeg'}
+    );
+
+    let clipBase64: string | null = null;
+    let clipMime = 'audio/wav';
+    for (const c of candidates) {
+      try {
+        const res = await fetch(c.url);
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || ct.includes('text/html')) continue;
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength < 500) continue;
+        clipBase64 = arrayBufferToBase64Local(buf);
+        clipMime = c.mimeType;
+        break;
+      } catch {
+        // Try next bank clip
+      }
+    }
+
+    if (!clipBase64) {
+      clipBase64 = buildSoftPreviewBellWavBase64();
+      clipMime = 'audio/wav';
+    }
+
+    if (voicePreviewCapTimerRef.current !== null) {
+      window.clearTimeout(voicePreviewCapTimerRef.current);
+    }
+    voicePreviewCapTimerRef.current = window.setTimeout(() => {
+      voicePreviewCapTimerRef.current = null;
+      void stopSantaAudioWithFade(250).finally(() => setIsPreviewingVoice(false));
+    }, 5000);
+
+    await playSantaAudio({
+      audioBase64: clipBase64,
+      audioMimeType: clipMime,
+      fallbackText: '',
+      useBrowserFallback: false,
+      disableBrowserFallback: true,
+      onEnd: () => {
+        if (voicePreviewCapTimerRef.current !== null) {
+          window.clearTimeout(voicePreviewCapTimerRef.current);
+          voicePreviewCapTimerRef.current = null;
+        }
+        setIsPreviewingVoice(false);
+      },
+    });
+  };
 
   useEffect(() => {
     setCtaCountdown(10);
@@ -131,13 +287,85 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (config.parentEmail && !pixParentEmail) {
+      setPixParentEmail(config.parentEmail);
+    }
+  }, [config.parentEmail, pixParentEmail]);
+
+  // Poll PIX payment status every 3s while QR code is displayed
+  useEffect(() => {
+    const paymentId = pixData?.paymentId;
+    if (!checkoutModalPlanId || !paymentId) {
+      return;
+    }
+
+    let cancelled = false;
+    const pollStatus = async () => {
+      try {
+        const res = await fetch(`/api/pay/status/${encodeURIComponent(paymentId)}`);
+        if (!res.ok) return;
+        const statusData = (await res.json()) as PayStatusResponse;
+        if (cancelled) return;
+        if (statusData.paid && statusData.token && statusData.planId) {
+          const confirmedPlanId = statusData.planId;
+          const cleanEmail = pixParentEmail.trim().toLowerCase();
+          const nextConfig: CallConfig = {
+            ...config,
+            planId: confirmedPlanId,
+            ...(cleanEmail ? {parentEmail: cleanEmail} : {}),
+          };
+          onChange(nextConfig);
+          try {
+            sessionStorage.setItem(
+              PENDING_CHECKOUT_STORAGE_KEY,
+              JSON.stringify({
+                config: nextConfig,
+                ref: referrerId || undefined,
+                savedAt: Date.now(),
+              })
+            );
+            sessionStorage.removeItem(LAST_PAYMENT_ID_STORAGE_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+          setCheckoutModalPlanId(null);
+          setPixData(null);
+          setPixError(null);
+          onPaymentConfirmed?.({token: statusData.token, planId: confirmedPlanId});
+        }
+      } catch {
+        // Ignore transient network polling error and keep retrying every 3s
+      }
+    };
+
+    void pollStatus();
+    const intervalId = window.setInterval(() => {
+      void pollStatus();
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [
+    checkoutModalPlanId,
+    config,
+    onChange,
+    onPaymentConfirmed,
+    pixData?.paymentId,
+    pixParentEmail,
+    referrerId,
+  ]);
+
   const updateField = <K extends keyof CallConfig>(key: K, value: CallConfig[K]) => {
     onChange({...config, [key]: value});
   };
 
-  const persistPendingCheckout = (targetPlanId: PlanId, fallbackName?: string) => {
+  const persistPendingCheckout = (targetPlanId: PlanId, fallbackName?: string, overrideEmail?: string) => {
     try {
       const effectiveChildName = config.childName.trim() || fallbackName || '';
+      const effectiveEmail = (overrideEmail ?? config.parentEmail).trim();
       sessionStorage.setItem(
         PENDING_CHECKOUT_STORAGE_KEY,
         JSON.stringify({
@@ -145,6 +373,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
             ...config,
             planId: targetPlanId,
             ...(effectiveChildName ? {childName: effectiveChildName} : {}),
+            ...(effectiveEmail ? {parentEmail: effectiveEmail} : {}),
           },
           ref: referrerId || undefined,
           savedAt: Date.now(),
@@ -155,21 +384,92 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
     }
   };
 
-  const handleSelectPlanCheckout = async (planId: PlanId, e?: React.MouseEvent) => {
+  const handleOpenPlanCheckoutModal = (planId: PlanId, e?: React.MouseEvent) => {
     if (e) {
+      e.preventDefault();
       e.stopPropagation();
     }
     setCheckoutNotice(null);
+    setPixError(null);
+    setPixData(null);
+    setCopiedPixCode(false);
+    setIsRedirectingCard(false);
     updateField('planId', planId);
     persistPendingCheckout(planId);
+    if (!pixParentEmail && config.parentEmail) {
+      setPixParentEmail(config.parentEmail);
+    }
+    setCheckoutModalPlanId(planId);
+  };
 
-    const url = asaasLinks[planId];
-    if (isSafeHttpUrl(url)) {
+  const handleGeneratePixQrCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!checkoutModalPlanId || isCreatingPix) return;
+
+    const cleanName = pixParentName.trim();
+    const cleanEmail = pixParentEmail.trim().toLowerCase();
+    if (cleanName.length < 2) {
+      setPixError('Informe seu nome completo para gerar o PIX.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setPixError('Informe um e-mail válido para gerar o PIX.');
       return;
     }
 
-    if (e) {
-      e.preventDefault();
+    setPixError(null);
+    setIsCreatingPix(true);
+    persistPendingCheckout(checkoutModalPlanId, undefined, cleanEmail);
+
+    try {
+      const res = await fetch('/api/pay/create-pix', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          planId: checkoutModalPlanId,
+          parentName: cleanName,
+          parentEmail: cleanEmail,
+          ...(referrerId ? {ref: referrerId} : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as PixCreateResponse & {error?: string};
+      if (!res.ok || !data.paymentId || !data.encodedImage || !data.payload) {
+        throw new Error(data.error || 'Não foi possível gerar o QR Code PIX agora.');
+      }
+      try {
+        sessionStorage.setItem(LAST_PAYMENT_ID_STORAGE_KEY, data.paymentId);
+      } catch {
+        // Ignore storage errors
+      }
+      setPixData(data);
+    } catch (err) {
+      setPixError(err instanceof Error ? err.message : 'Erro ao gerar cobrança PIX.');
+    } finally {
+      setIsCreatingPix(false);
+    }
+  };
+
+  const handleCopyPixPayload = async () => {
+    if (!pixData?.payload) return;
+    try {
+      await navigator.clipboard.writeText(pixData.payload);
+      setCopiedPixCode(true);
+      window.setTimeout(() => setCopiedPixCode(false), 2500);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleSameTabCardOrBoletoCheckout = async () => {
+    if (!checkoutModalPlanId || isRedirectingCard) return;
+    setPixError(null);
+    setIsRedirectingCard(true);
+    persistPendingCheckout(checkoutModalPlanId, undefined, pixParentEmail);
+
+    const staticUrl = asaasLinks[checkoutModalPlanId];
+    if (isSafeHttpUrl(staticUrl)) {
+      window.location.href = staticUrl;
+      return;
     }
 
     try {
@@ -177,23 +477,25 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          planId,
+          planId: checkoutModalPlanId,
           ...(referrerId ? {ref: referrerId} : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {url?: string; error?: string};
       if (res.ok && isSafeHttpUrl(data.url)) {
-        window.location.assign(data.url);
+        window.location.href = data.url;
         return;
       }
-      setCheckoutNotice(
+      setPixError(
         data.error ||
-          `Link de checkout Asaas não configurado no servidor para este plano (ASAAS_API_KEY ou ASAAS_LINK_${planId.toUpperCase()}).`
+          `Link de checkout Asaas não configurado no servidor para este plano (ASAAS_API_KEY ou ASAAS_LINK_${checkoutModalPlanId.toUpperCase()}).`
       );
+      setIsRedirectingCard(false);
     } catch {
-      setCheckoutNotice(
-        `Link de checkout Asaas não configurado no servidor para este plano (ASAAS_API_KEY ou ASAAS_LINK_${planId.toUpperCase()}).`
+      setPixError(
+        `Link de checkout Asaas não configurado no servidor para este plano (ASAAS_API_KEY ou ASAAS_LINK_${checkoutModalPlanId.toUpperCase()}).`
       );
+      setIsRedirectingCard(false);
     }
   };
 
@@ -266,8 +568,8 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
     selectedPlan.id,
     debugModeActive
   );
-  const selectedAsaasUrl = asaasLinks[selectedPlan.id];
   const farewellSeconds = selectedPlan.durationSeconds <= 15 ? 3 : 6;
+  const modalPlan = PLANS.find((p) => p.id === checkoutModalPlanId) || null;
 
   const handleStartCall = (e: React.FormEvent) => {
     e.preventDefault();
@@ -387,7 +689,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
       </header>
 
       <form onSubmit={handleStartCall} className="max-w-5xl mx-auto px-4 sm:px-8 py-8 space-y-10">
-        {debugModeActive && (
+        {debugModeActive && Boolean(entitlementToken) && (
           <div
             role="status"
             className="rounded-2xl border-2 border-red-500 bg-red-600/20 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-sm text-red-100 shadow-[0_0_24px_rgba(220,38,38,0.3)]"
@@ -400,13 +702,6 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                 Checkout Asaas ignorado para testes. Desative antes do deploy em produção.
               </span>
             </div>
-            {debugMissingEnvVars.length > 0 && (
-              <span className="text-[11px] font-mono text-red-200/90">
-                Variáveis ausentes ({debugMissingEnvVars.length}):{' '}
-                {debugMissingEnvVars.slice(0, 5).join(', ')}
-                {debugMissingEnvVars.length > 5 ? '...' : ''}
-              </span>
-            )}
           </div>
         )}
 
@@ -471,19 +766,29 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
             </div>
           )}
 
-          <div>
-            <h2
-              id="planos-heading"
-              className="text-xl sm:text-2xl font-semibold text-[#F7F4EC]"
-              style={{fontFamily: 'var(--font-display)'}}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2
+                id="planos-heading"
+                className="text-xl sm:text-2xl font-semibold text-[#F7F4EC]"
+                style={{fontFamily: 'var(--font-display)'}}
+              >
+                1. Escolha o Plano da Ligação
+              </h2>
+              <p className="text-sm text-[#A8A396] mt-1">
+                {debugModeActive
+                  ? 'Modo Debug ativo: clique em "Selecionar plano" em qualquer card para abrir a chamada diretamente sem checkout.'
+                  : 'Selecione a experiência ideal para sua família. Clique em "Selecionar plano" para abrir o pagamento seguro via Asaas.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handlePreviewSantaVoice()}
+              className="min-h-[42px] px-4 rounded-xl border border-[#D4AF37]/45 bg-[#13151C] hover:bg-[#1C1F2B] text-xs font-semibold text-[#F5D97E] inline-flex items-center gap-2 cursor-pointer shrink-0 transition-colors"
             >
-              1. Escolha o Plano da Ligação
-            </h2>
-            <p className="text-sm text-[#A8A396] mt-1">
-              {debugModeActive
-                ? 'Modo Debug ativo: clique em "Selecionar plano" em qualquer card para abrir a chamada diretamente sem checkout.'
-                : 'Selecione a experiência ideal para sua família. Clique em "Selecionar plano" para abrir o pagamento seguro via Asaas.'}
-            </p>
+              <Volume2 className={`w-4 h-4 ${isPreviewingVoice ? 'animate-pulse text-emerald-400' : 'text-[#D4AF37]'}`} aria-hidden="true" />
+              <span>{isPreviewingVoice ? 'Parar prévia da voz (5s)' : 'Ouvir prévia da voz (5s)'}</span>
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -497,7 +802,6 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                 plan.id,
                 debugModeActive
               );
-              const asaasUrl = asaasLinks[plan.id];
               const origin = typeof window !== 'undefined' ? window.location.origin : '';
               const debugDirectUrl =
                 debugModeActive && entitlementToken
@@ -566,10 +870,10 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                         <span className="text-sm font-normal text-[#B5AFA2]">
                           (
                           {plan.id === 'familia'
-                            ? '60s por chamada'
+                            ? 'cerca de 60s por chamada'
                             : plan.id === 'audio'
                               ? 'Só Áudio'
-                              : `${plan.durationSeconds}s`}
+                              : `cerca de ${plan.durationSeconds}s`}
                           )
                         </span>
                       </span>
@@ -606,24 +910,13 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                         <Check className="w-4 h-4 text-emerald-400" aria-hidden="true" />
                         Plano liberado
                       </span>
-                    ) : isSafeHttpUrl(asaasUrl) ? (
-                      <a
-                        href={asaasUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => handleSelectPlanCheckout(plan.id, e)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#D4AF37] text-[#0B0C10] font-bold hover:bg-[#E5C454] transition-colors"
-                      >
-                        <span>Selecionar plano</span>
-                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                      </a>
                     ) : (
                       <button
                         type="button"
-                        onClick={(e) => handleSelectPlanCheckout(plan.id, e)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#D4AF37]/40 bg-[#1B1E28] text-[#F5D97E] font-semibold hover:bg-[#242836] cursor-pointer"
+                        onClick={(e) => handleOpenPlanCheckoutModal(plan.id, e)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#D4AF37] text-[#0B0C10] font-bold hover:bg-[#E5C454] transition-colors cursor-pointer"
                       >
-                        <CreditCard className="w-3.5 h-3.5" aria-hidden="true" />
+                        <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Selecionar plano</span>
                       </button>
                     )}
@@ -867,7 +1160,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
             <div className="hidden sm:block text-sm">
               <span className="text-[#F7F4EC] font-semibold">
                 {selectedPlan.title} (
-                {isAudioPlan ? 'Só Áudio' : `${selectedPlan.durationSeconds}s`})
+                {isAudioPlan ? 'Só Áudio' : `cerca de ${selectedPlan.durationSeconds}s`})
               </span>
               <span className="text-[#9CA3AF] mx-2">·</span>
               <span className="text-[#F5D97E] font-semibold tabular-nums">
@@ -876,28 +1169,14 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
             </div>
 
             {!isSelectedPlanPaid ? (
-              isSafeHttpUrl(selectedAsaasUrl) ? (
-                <a
-                  href={selectedAsaasUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => handleSelectPlanCheckout(selectedPlan.id, e)}
-                  className="w-full sm:w-auto min-h-[52px] px-7 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-base flex items-center justify-center gap-2.5 shadow-lg hover:bg-[#E5C454] active:scale-[0.98] transition-all"
-                >
-                  <Lock className="w-5 h-5" aria-hidden="true" />
-                  <span>Selecionar plano · Pagar {selectedPlan.priceLabel}</span>
-                  <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  onClick={(e) => handleSelectPlanCheckout(selectedPlan.id, e)}
-                  className="w-full sm:w-auto min-h-[52px] px-7 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-base flex items-center justify-center gap-2.5 shadow-lg hover:bg-[#E5C454] active:scale-[0.98] transition-all cursor-pointer"
-                >
-                  <CreditCard className="w-5 h-5" aria-hidden="true" />
-                  <span>Selecionar plano · Pagar {selectedPlan.priceLabel}</span>
-                </button>
-              )
+              <button
+                type="button"
+                onClick={(e) => handleOpenPlanCheckoutModal(selectedPlan.id, e)}
+                className="w-full sm:w-auto min-h-[52px] px-7 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-base flex items-center justify-center gap-2.5 shadow-lg hover:bg-[#E5C454] active:scale-[0.98] transition-all cursor-pointer"
+              >
+                <Lock className="w-5 h-5" aria-hidden="true" />
+                <span>Selecionar plano · Pagar {selectedPlan.priceLabel}</span>
+              </button>
             ) : isAudioPlan ? (
               <button
                 type="submit"
@@ -1030,6 +1309,187 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
               )}
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Same-tab Checkout Modal: PIX na mesma tela + Cartão/Boleto na mesma aba */}
+      {checkoutModalPlanId && modalPlan && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="same-tab-checkout-title"
+        >
+          <div className="w-full max-w-md rounded-3xl border border-[#D4AF37]/50 bg-[#13151C] p-6 sm:p-7 space-y-5 shadow-2xl my-auto">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                  <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                  Pagamento Seguro · Mesma Aba
+                </span>
+                <h2
+                  id="same-tab-checkout-title"
+                  className="text-xl font-semibold text-[#F7F4EC]"
+                  style={{fontFamily: 'var(--font-display)'}}
+                >
+                  {modalPlan.title} · {modalPlan.priceLabel}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCheckoutModalPlanId(null);
+                  setPixData(null);
+                  setPixError(null);
+                }}
+                aria-label="Fechar modal de pagamento"
+                className="p-2 rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/5 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {pixError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-400/40 bg-red-950/60 px-3.5 py-2.5 text-xs text-red-100"
+              >
+                {pixError}
+              </div>
+            )}
+
+            {!pixData ? (
+              <form onSubmit={handleGeneratePixQrCode} className="space-y-4">
+                <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4 space-y-3">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                    Opção 1 · PIX na hora (QR Code nesta tela)
+                  </p>
+                  <div className="space-y-2.5">
+                    <div>
+                      <label htmlFor="pix-parent-name" className="block text-xs text-[#E5E0D4] mb-1">
+                        Nome completo do responsável
+                      </label>
+                      <input
+                        id="pix-parent-name"
+                        type="text"
+                        required
+                        value={pixParentName}
+                        onChange={(e) => setPixParentName(e.target.value)}
+                        placeholder="Ex: Maria Clara Silva"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="pix-parent-email" className="block text-xs text-[#E5E0D4] mb-1">
+                        E-mail para confirmação
+                      </label>
+                      <input
+                        id="pix-parent-email"
+                        type="email"
+                        required
+                        value={pixParentEmail}
+                        onChange={(e) => setPixParentEmail(e.target.value)}
+                        placeholder="seuemail@exemplo.com"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37]"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isCreatingPix || isRedirectingCard}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-emerald-500 text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:bg-emerald-400 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {isCreatingPix ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        <span>Gerando QR Code PIX...</span>
+                      </>
+                    ) : (
+                      <>
+                        <QrCode className="w-4 h-4" aria-hidden="true" />
+                        <span>Gerar QR Code PIX ({modalPlan.priceLabel})</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="relative flex items-center justify-center">
+                  <span className="w-full border-t border-white/10" />
+                  <span className="px-3 text-[11px] uppercase tracking-wider text-[#8D887C] bg-[#13151C] absolute">
+                    ou
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isCreatingPix || isRedirectingCard}
+                  onClick={() => void handleSameTabCardOrBoletoCheckout()}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:bg-[#E5C454] transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {isRedirectingCard ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span>Abrindo checkout seguro...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CreditCard className="w-4 h-4" aria-hidden="true" />
+                      <span>Pagar com Cartão ou Boleto (Asaas)</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            ) : (
+              <div className="space-y-4 text-center">
+                <div className="inline-block rounded-2xl bg-white p-3 shadow-lg">
+                  <img
+                    src={`data:image/png;base64,${pixData.encodedImage}`}
+                    alt="QR Code PIX para pagamento"
+                    className="w-48 h-48 object-contain"
+                  />
+                </div>
+
+                <div className="space-y-2 text-left">
+                  <label htmlFor="pix-copia-cola" className="block text-xs font-medium text-[#E5E0D4]">
+                    PIX Copia e Cola
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="pix-copia-cola"
+                      type="text"
+                      readOnly
+                      value={pixData.payload}
+                      className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#0B0C10] border border-white/15 text-xs font-mono text-[#E5E7EB]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyPixPayload()}
+                      className="min-h-[42px] px-3.5 rounded-xl bg-[#D4AF37] text-[#0B0C10] text-xs font-bold flex items-center gap-1.5 hover:bg-[#E5C454] cursor-pointer shrink-0"
+                    >
+                      {copiedPixCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedPixCode ? 'Copiado!' : 'Copiar código Pix'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  role="status"
+                  className="rounded-xl border border-emerald-500/35 bg-emerald-950/35 px-4 py-3 flex items-center justify-center gap-2.5 text-xs font-medium text-emerald-200"
+                >
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" aria-hidden="true" />
+                  <span>Aguardando pagamento PIX... Liberação automática na mesma aba.</span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleSameTabCardOrBoletoCheckout()}
+                  className="w-full min-h-[40px] px-4 rounded-xl border border-white/15 text-xs font-medium text-[#D1D5DB] hover:bg-white/5 cursor-pointer"
+                >
+                  Prefere Cartão ou Boleto? Pagar no Asaas
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

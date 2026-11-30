@@ -30,7 +30,7 @@ export const PLANS: PlanOption[] = [
     title: 'Chamada Rápida',
     durationSeconds: 15,
     priceLabel: 'R$ 9,90',
-    summary: '1 ligação rápida com nome + despedida.',
+    summary: 'Ligação rápida de cerca de 15s com nome + despedida.',
     interactive: false,
   },
   {
@@ -38,7 +38,7 @@ export const PLANS: PlanOption[] = [
     title: 'Chamada Especial',
     durationSeconds: 30,
     priceLabel: 'R$ 19,90',
-    summary: '1 ligação com elogio e conselho personalizados.',
+    summary: 'Ligação de cerca de 30s com elogio e conselho personalizados.',
     interactive: false,
   },
   {
@@ -46,7 +46,7 @@ export const PLANS: PlanOption[] = [
     title: 'Conversa Mágica',
     durationSeconds: 60,
     priceLabel: 'R$ 29,90',
-    summary: '1 conversa completa ao vivo com o Papai Noel.',
+    summary: 'Conversa completa ao vivo de cerca de 60s com o Papai Noel.',
     interactive: true,
   },
   {
@@ -54,7 +54,7 @@ export const PLANS: PlanOption[] = [
     title: 'Passe Família Ilimitado',
     durationSeconds: 60,
     priceLabel: 'R$ 39,90',
-    summary: '60s por chamada · Chamadas ilimitadas até o Natal.',
+    summary: 'Cerca de 60s por chamada · Chamadas ilimitadas até o Natal.',
     interactive: true,
     badge: 'MELHOR ESCOLHA',
     topTag: 'MAIS VANTAJOSO',
@@ -221,9 +221,30 @@ export interface AdminOverviewResponse {
 export interface DebugStatusResponse {
   debugActive: boolean;
   requiresAdminToken?: boolean;
+  authenticated?: boolean;
   environment: string;
-  missingEnvVars: string[];
-  configured: Record<string, boolean>;
+  missingEnvVars?: string[];
+  configured?: Record<string, boolean>;
+}
+
+export interface PixCreateResponse {
+  paymentId: string;
+  planId: PlanId;
+  value: number;
+  payload: string;
+  encodedImage: string;
+  expirationDate?: string;
+  status?: string;
+}
+
+export interface PayStatusResponse {
+  paid: boolean;
+  status: string;
+  paymentId: string;
+  planId?: PlanId;
+  token?: string;
+  magicLink?: string;
+  ref?: string;
 }
 
 export interface AsaasBuyerSummary {

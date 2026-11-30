@@ -13,6 +13,7 @@ import {
   Lock,
   RotateCcw,
   Share2,
+  Smartphone,
   Sparkles,
   UserCheck,
   X,
@@ -60,9 +61,28 @@ const DEFAULT_ASAAS_LINKS: AsaasPlanLinks = {
 };
 
 const PENDING_CHECKOUT_KEY = 'santa_pending_checkout';
+const LAST_PAYMENT_ID_KEY = 'santa_last_payment_id';
 const ADMIN_TOKEN_SESSION_KEY = 'santa_admin_token';
 const REF_STORAGE_KEY = 'santa_ref_id';
 const SAVED_MAGICS_KEY = 'santa_my_magics';
+
+function isInternalPreviewHost(hostname: string): boolean {
+  return /^ais-(?:dev|pre)-/i.test(hostname) && /\.run\.app$/i.test(hostname);
+}
+
+function resolveDefaultAppUrl(): string {
+  const viteUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? ((import.meta.env as Record<string, string | undefined>).VITE_APP_URL || '').trim()
+      : '';
+  if (viteUrl) return viteUrl;
+  if (typeof window !== 'undefined' && window.location.origin) {
+    if (!isInternalPreviewHost(window.location.hostname)) {
+      return window.location.origin;
+    }
+  }
+  return 'https://noelchama.com.br';
+}
 
 function isSafeHttpUrl(url: string | null | undefined): url is string {
   if (!url) return false;
@@ -368,8 +388,17 @@ export default function App() {
       }
     }
 
-    const pagamentoOk = params?.get('pagamento') === 'ok' && Boolean(params?.get('id'));
-    const pagamentoId = params?.get('id')?.trim() || '';
+    const rawPagamentoFlag = params?.get('pagamento') === 'ok';
+    let lastStoredPaymentId = '';
+    if (typeof window !== 'undefined') {
+      try {
+        lastStoredPaymentId = sessionStorage.getItem(LAST_PAYMENT_ID_KEY) || '';
+      } catch {
+        lastStoredPaymentId = '';
+      }
+    }
+    const pagamentoId = (params?.get('id')?.trim() || lastStoredPaymentId || '').trim();
+    const pagamentoOk = rawPagamentoFlag;
     const debugQueryFlag = params?.get('debug') === 'true';
     const debugQueryAdminToken = params?.get('adminToken')?.trim() || '';
 
@@ -455,25 +484,38 @@ export default function App() {
   const [isGeneratingAudioMagic, setIsGeneratingAudioMagic] = useState<boolean>(false);
   const [audioMagicError, setAudioMagicError] = useState<string | null>(null);
   const [frontCameraStream, setFrontCameraStream] = useState<MediaStream | null>(null);
+  const [cameraUnavailable, setCameraUnavailable] = useState<boolean>(false);
+  const [isInAppWebView] = useState<boolean>(() => {
+    if (typeof navigator === 'undefined') return false;
+    return /(FBAN|FBAV|Instagram|WhatsApp|Line\/|MicroMessenger|\bwv\b)/i.test(
+      navigator.userAgent || ''
+    );
+  });
+  const [dismissedWebViewBanner, setDismissedWebViewBanner] = useState<boolean>(false);
+  const [copiedWebViewUrl, setCopiedWebViewUrl] = useState<boolean>(false);
 
   // Payment, Token, Parent Profile & Referrals state
   const [asaasLinks, setAsaasLinks] = useState<AsaasPlanLinks>(DEFAULT_ASAAS_LINKS);
-  const [publicAppUrl, setPublicAppUrl] = useState<string>(() =>
-    typeof window !== 'undefined' ? window.location.origin : ''
-  );
+  const [publicAppUrl, setPublicAppUrl] = useState<string>(() => resolveDefaultAppUrl());
   const [entitlementToken, setEntitlementToken] = useState<string | null>(null);
   const [paidPlanId, setPaidPlanId] = useState<PlanId | null>(null);
   const [referrerId] = useState<string | null>(initialState.referrerId);
   const [isConfirmingPayment, setIsConfirmingPayment] = useState<boolean>(
     initialState.pagamentoOk || initialState.isAudioLink || initialState.isVideoLink
   );
+  const [validationStage, setValidationStage] = useState<1 | 2 | 3>(1);
+  const [validationTimedOut, setValidationTimedOut] = useState<boolean>(false);
+  const [validationRetryNonce, setValidationRetryNonce] = useState<number>(0);
   const [paymentConfirmError, setPaymentConfirmError] = useState<string | null>(null);
+  const [endedCountdownSeconds, setEndedCountdownSeconds] = useState<number>(20);
+  const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
   const [checkoutGate, setCheckoutGate] = useState<{
     config: CallConfig;
     sourceType: 'audio' | 'video';
     reason: string;
   } | null>(null);
   const [debugStatus, setDebugStatus] = useState<DebugStatusResponse | null>(null);
+  const [hasVerifiedAdminSession, setHasVerifiedAdminSession] = useState<boolean>(false);
   const [debugModeActive, setDebugModeActive] = useState<boolean>(false);
   const [isTogglingDebug, setIsTogglingDebug] = useState<boolean>(false);
   const [debugError, setDebugError] = useState<string | null>(null);
@@ -510,6 +552,7 @@ export default function App() {
   const audioRequestIdRef = useRef<number>(0);
   const audioMagicPresetTextRef = useRef<string | undefined>(initialState.initialAudioText);
   const entitlementTokenRef = useRef<string | null>(entitlementToken);
+  const cameraFacingModeRef = useRef<'user' | 'environment'>('user');
 
   useEffect(() => {
     screenRef.current = screen;
@@ -518,6 +561,10 @@ export default function App() {
   useEffect(() => {
     entitlementTokenRef.current = entitlementToken;
   }, [entitlementToken]);
+
+  useEffect(() => {
+    cameraFacingModeRef.current = cameraFacingMode;
+  }, [cameraFacingMode]);
 
   const handleConfigChange = (next: CallConfig) => {
     setConfig(next);
@@ -562,6 +609,7 @@ export default function App() {
   );
 
   const stopCameraStream = useCallback(() => {
+    setCameraUnavailable(false);
     setFrontCameraStream((prev) => {
       if (prev) {
         prev.getTracks().forEach((t) => t.stop());
@@ -570,20 +618,23 @@ export default function App() {
     });
   }, []);
 
-  const requestFrontCameraStream = useCallback(async () => {
+  const requestFrontCameraStream = useCallback(async (overrideFacing?: 'user' | 'environment') => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setCameraUnavailable(true);
       setFrontCameraStream(null);
       return;
     }
+    const facing = overrideFacing || cameraFacingModeRef.current || 'user';
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: {facingMode: 'user'},
+        video: {facingMode: facing},
         audio: false,
       });
       if (screenRef.current !== 'call') {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
+      setCameraUnavailable(false);
       setFrontCameraStream((prev) => {
         if (prev && prev !== stream) {
           prev.getTracks().forEach((t) => t.stop());
@@ -591,6 +642,7 @@ export default function App() {
         return stream;
       });
     } catch {
+      setCameraUnavailable(true);
       setFrontCameraStream((prev) => {
         if (prev) {
           prev.getTracks().forEach((t) => t.stop());
@@ -599,6 +651,14 @@ export default function App() {
       });
     }
   }, []);
+
+  const handleToggleCameraFacing = useCallback(() => {
+    const nextFacing: 'user' | 'environment' =
+      cameraFacingModeRef.current === 'user' ? 'environment' : 'user';
+    cameraFacingModeRef.current = nextFacing;
+    setCameraFacingMode(nextFacing);
+    void requestFrontCameraStream(nextFacing);
+  }, [requestFrontCameraStream]);
 
   const prepareGreetingFromServer = useCallback(
     async (targetConfig: CallConfig, overrideToken?: string | null) => {
@@ -761,10 +821,22 @@ export default function App() {
       })
       .catch(() => undefined);
 
-    void fetch('/api/debug/status')
+    let savedAdminToken = '';
+    try {
+      savedAdminToken = (sessionStorage.getItem(ADMIN_TOKEN_SESSION_KEY) || '').trim();
+    } catch {
+      savedAdminToken = '';
+    }
+
+    void fetch('/api/debug/status', {
+      headers: savedAdminToken ? {'x-admin-token': savedAdminToken} : undefined,
+    })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: DebugStatusResponse | null) => {
-        if (data) setDebugStatus(data);
+        if (data) {
+          setDebugStatus(data);
+          setHasVerifiedAdminSession(Boolean(data.authenticated));
+        }
       })
       .catch(() => undefined);
 
@@ -792,10 +864,18 @@ export default function App() {
       .catch(() => undefined);
 
     const bootstrapTokenOrPayment = async () => {
-      // 1) Asaas checkout return: ?pagamento=ok&id=<paymentId>
-      if (initialState.pagamentoOk && initialState.pagamentoId) {
+      // 1) Asaas checkout return: ?pagamento=ok&id=<paymentId> (or last stored paymentId)
+      if (initialState.pagamentoOk) {
+        if (!initialState.pagamentoId) {
+          setIsConfirmingPayment(false);
+          setPaymentConfirmError(
+            'Não recebemos o código da transação na URL de retorno. Se você já concluiu o PIX/pagamento, abra a Área dos Pais para continuar.'
+          );
+          return;
+        }
         setIsConfirmingPayment(true);
         setPaymentConfirmError(null);
+        setValidationTimedOut(false);
         try {
           const res = await fetch('/api/pay/confirm', {
             method: 'POST',
@@ -814,6 +894,11 @@ export default function App() {
           };
           if (!res.ok || !data.paid || !data.token || !data.planId) {
             throw new Error(data.error || 'Não foi possível confirmar o pagamento no Asaas.');
+          }
+          try {
+            sessionStorage.removeItem(LAST_PAYMENT_ID_KEY);
+          } catch {
+            // Ignore storage errors
           }
           setEntitlementToken(data.token);
           entitlementTokenRef.current = data.token;
@@ -970,7 +1055,68 @@ export default function App() {
 
     void bootstrapTokenOrPayment();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [validationRetryNonce]);
+
+  // TASK 4.4: Estágios nominais 1/3 -> 2/3 -> 3/3 e timeout global de 8000ms na validação inicial
+  useEffect(() => {
+    if (!isConfirmingPayment) {
+      setValidationStage(1);
+      setValidationTimedOut(false);
+      return;
+    }
+
+    setValidationStage(1);
+    setValidationTimedOut(false);
+
+    const stage2Timer = window.setTimeout(() => setValidationStage(2), 2000);
+    const stage3Timer = window.setTimeout(() => setValidationStage(3), 4500);
+    const timeoutTimer = window.setTimeout(() => {
+      setValidationTimedOut(true);
+    }, 8000);
+
+    return () => {
+      window.clearTimeout(stage2Timer);
+      window.clearTimeout(stage3Timer);
+      window.clearTimeout(timeoutTimer);
+    };
+  }, [isConfirmingPayment, validationRetryNonce]);
+
+  // TASK 4.4: Auto-retorno para Início após 20s na tela final ("Feliz Natal")
+  useEffect(() => {
+    if (screen !== 'ended') {
+      setEndedCountdownSeconds(20);
+      return;
+    }
+
+    setEndedCountdownSeconds(20);
+    const deadlineMs = Date.now() + 20000;
+    const intervalId = window.setInterval(() => {
+      const remaining = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+      setEndedCountdownSeconds(remaining);
+      if (remaining <= 0) {
+        window.clearInterval(intervalId);
+        screenRef.current = 'home';
+        setScreen('home');
+      }
+    }, 250);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [screen]);
+
+  const handlePaymentConfirmedFromModal = useCallback(
+    ({token, planId}: {token: string; planId: PlanId}) => {
+      setEntitlementToken(token);
+      entitlementTokenRef.current = token;
+      setPaidPlanId(planId);
+      setConfig((prev) => ({...prev, planId}));
+      setCheckoutGate(null);
+      setPaymentConfirmError(null);
+      setShowPostPayRegister(true);
+    },
+    []
+  );
 
   const handleToggleDebugMode = useCallback(
     async (
@@ -1287,14 +1433,57 @@ export default function App() {
     PLANS.find((p) => p.id === checkoutGate?.config.planId) || PLANS[3];
   const checkoutAsaasUrl = checkoutGate ? asaasLinks[checkoutGate.config.planId] : null;
 
-  const canUseDebugMode = true;
+  const isProdMode = import.meta.env.PROD || debugStatus?.environment === 'production';
+  const canUseDebugMode = !isProdMode || hasVerifiedAdminSession;
 
   return (
     <div className="min-h-[100dvh] bg-[#0B0C10] text-[#F7F4EC] relative overflow-x-hidden">
       <SnowfallBackground />
       <OfflineIndicator />
 
-      {debugModeActive && (
+      {isInAppWebView && !dismissedWebViewBanner && screen !== 'call' && (
+        <div
+          role="region"
+          aria-label="Aviso de navegador"
+          className="relative z-40 w-full bg-amber-500/15 border-b border-amber-400/40 px-4 py-2.5 backdrop-blur-md"
+        >
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
+            <div className="flex items-center gap-2 min-w-0">
+              <Smartphone className="w-4 h-4 text-[#F5D97E] shrink-0" aria-hidden="true" />
+              <span>
+                Para câmera, microfone e áudio funcionarem sem bloqueios,{' '}
+                <strong className="text-white">Abra no Safari/Chrome</strong>.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined' && navigator.clipboard) {
+                    void navigator.clipboard.writeText(window.location.href).then(() => {
+                      setCopiedWebViewUrl(true);
+                      window.setTimeout(() => setCopiedWebViewUrl(false), 2000);
+                    });
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-[#D4AF37] text-[#0B0C10] font-bold hover:bg-[#E5C454] cursor-pointer"
+              >
+                {copiedWebViewUrl ? 'Link copiado!' : 'Copiar link'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedWebViewBanner(true)}
+                aria-label="Fechar aviso de navegador"
+                className="p-1 rounded-md text-amber-200 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {debugModeActive && Boolean(entitlementToken) && (
         <div
           role="status"
           className="fixed top-2 left-1/2 -translate-x-1/2 z-[60] pointer-events-none px-3.5 py-1 rounded-full bg-red-600/95 border border-red-300 text-white text-[11px] font-extrabold uppercase tracking-wider shadow-[0_4px_18px_rgba(220,38,38,0.6)]"
@@ -1309,21 +1498,73 @@ export default function App() {
           className="fixed w-px h-px opacity-0 pointer-events-none overflow-hidden -z-10"
         >
           <video src="/videos/santa-hello.mp4" preload="auto" muted playsInline />
-          <video src="/videos/santa-listening.mp4" preload="auto" muted playsInline />
-          <video src="/videos/santa-talking.mp4" preload="auto" muted playsInline />
           <video src="/videos/santa-goodbye.mp4" preload="auto" muted playsInline />
         </div>
       )}
 
-      {/* Payment Verification / Token Validation Overlay */}
+      {/* Payment Verification / Token Validation Overlay (3 stages + 8s timeout card) */}
       {isConfirmingPayment && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-          <div className="w-full max-w-sm rounded-3xl border border-[#D4AF37]/40 bg-[#13151C] p-6 text-center space-y-4 shadow-2xl">
-            <Loader2 className="w-8 h-8 animate-spin text-[#D4AF37] mx-auto" aria-hidden="true" />
-            <p className="text-sm font-medium text-[#F5D97E]">
-              Validando confirmação mágica de pagamento...
-            </p>
-          </div>
+          {validationTimedOut ? (
+            <div
+              role="alert"
+              className="w-full max-w-sm rounded-3xl border border-amber-400/50 bg-[#13151C] p-6 text-center space-y-4 shadow-2xl"
+            >
+              <Lock className="w-8 h-8 text-[#F5D97E] mx-auto" aria-hidden="true" />
+              <div className="space-y-1.5">
+                <h2
+                  className="text-lg font-semibold text-[#F7F4EC]"
+                  style={{fontFamily: 'var(--font-display)'}}
+                >
+                  Validação demorou mais que o esperado
+                </h2>
+                <p className="text-xs sm:text-sm text-[#C7C2B6] leading-relaxed">
+                  A conexão com o Polo Norte oscilou. Tente novamente ou volte para continuar.
+                </p>
+              </div>
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setValidationTimedOut(false);
+                    setValidationStage(1);
+                    setValidationRetryNonce((n) => n + 1);
+                  }}
+                  className="w-full min-h-[46px] px-4 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:bg-[#E5C454] cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                  <span>Tentar novamente</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsConfirmingPayment(false);
+                    setValidationTimedOut(false);
+                    setScreen('home');
+                  }}
+                  className="w-full min-h-[40px] px-4 rounded-xl border border-white/15 text-xs font-medium text-[#D1D5DB] hover:bg-white/5 cursor-pointer"
+                >
+                  Voltar ao início
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="w-full max-w-sm rounded-3xl border border-[#D4AF37]/40 bg-[#13151C] p-6 text-center space-y-4 shadow-2xl">
+              <Loader2 className="w-8 h-8 animate-spin text-[#D4AF37] mx-auto" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-[#F5D97E]">
+                  {validationStage === 1
+                    ? '1/3 Validando pagamento'
+                    : validationStage === 2
+                      ? '2/3 Gerando roteiro'
+                      : '3/3 Sincronizando áudios'}
+                </p>
+                <p className="text-xs text-[#A8A396]">
+                  Preparando a magia do Papai Noel para sua criança...
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1398,10 +1639,8 @@ export default function App() {
 
             <div className="space-y-2.5">
               {isSafeHttpUrl(checkoutAsaasUrl) ? (
-                <a
-                  href={checkoutAsaasUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
                   onClick={() => {
                     try {
                       sessionStorage.setItem(
@@ -1415,12 +1654,13 @@ export default function App() {
                     } catch {
                       // Ignore
                     }
+                    window.location.href = checkoutAsaasUrl;
                   }}
-                  className="w-full min-h-[50px] px-5 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:bg-[#E5C454]"
+                  className="w-full min-h-[50px] px-5 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:bg-[#E5C454] cursor-pointer"
                 >
+                  <CreditCard className="w-4 h-4" aria-hidden="true" />
                   <span>Selecionar plano · Pagar {checkoutPlan.priceLabel}</span>
-                  <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                </a>
+                </button>
               ) : (
                 <button
                   type="button"
@@ -1580,6 +1820,7 @@ export default function App() {
           <HomeScreen
             config={config}
             hasCustomConfig={hasCustomConfig}
+            showDebugButton={canUseDebugMode}
             onUnlockParent={() => {
               setPrepareError(null);
               setScreen('parent');
@@ -1909,6 +2150,8 @@ export default function App() {
 
       {screen === 'debug-panel' && (
         <DebugPanel
+          isProdMode={isProdMode}
+          onAdminAuthenticated={() => setHasVerifiedAdminSession(true)}
           onBack={() => {
             stopCurrentSantaVoice();
             setScreen('home');
@@ -1932,11 +2175,11 @@ export default function App() {
           referrerId={referrerId}
           onOpenMyMagics={() => setScreen('my-magics')}
           onMagicLinkCreated={appendSavedMagic}
+          onPaymentConfirmed={handlePaymentConfirmedFromModal}
           canUseDebugMode={canUseDebugMode}
           requiresAdminToken={debugStatus?.requiresAdminToken ?? true}
           debugModeActive={debugModeActive}
           isTogglingDebug={isTogglingDebug}
-          debugMissingEnvVars={debugStatus?.missingEnvVars || []}
           debugError={debugError}
           onToggleDebugMode={handleToggleDebugMode}
         />
@@ -2015,6 +2258,9 @@ export default function App() {
             void prepareGreetingFromServer(config);
           }}
           onRequestCameraStream={requestFrontCameraStream}
+          cameraUnavailable={cameraUnavailable}
+          cameraFacingMode={cameraFacingMode}
+          onToggleCameraFacing={handleToggleCameraFacing}
           helloVideoRef={helloVideoRef}
           listeningVideoRef={listeningVideoRef}
           talkingVideoRef={talkingVideoRef}
@@ -2113,6 +2359,10 @@ export default function App() {
                 <span>Início</span>
               </button>
             </div>
+
+            <p className="text-xs text-[#9CA3AF] tabular-nums">
+              Voltando ao início em {endedCountdownSeconds}s
+            </p>
           </div>
         </div>
       )}

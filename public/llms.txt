@@ -31,7 +31,7 @@ O **Chamada Mágica do Papai Noel** oferece experiências natalinas sob medida e
 - Links mágicos (`/?chamada=...` e `/?audio=...`) codificam os dados da sessão diretamente na URL sem exigir cadastro complexo.
 
 ## Contato e Recursos para Indexação
-- Site Principal: /
-- Sitemap XML: /sitemap.xml
-- Regras de Rastreamento: /robots.txt
-- Contato / Suporte aos Pais: via painel "Área dos Pais" (e-mail informado no envio do Link Mágico) em /
+- Site Principal: https://noelchama.com.br/
+- Sitemap XML: https://noelchama.com.br/sitemap.xml
+- Regras de Rastreamento: https://noelchama.com.br/robots.txt
+- Contato / Suporte aos Pais: via painel "Área dos Pais" (e-mail informado no envio do Link Mágico) em https://noelchama.com.br/
