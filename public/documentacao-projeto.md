@@ -38,11 +38,12 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 5. **Banco de Vozes em Disco + Modo Bank-First (Tier 1 100 RPD) + Painel Admin (`/admin`)**:
    - Lista `TOP_NAMES` (**120 nomes brasileiros**) + **9 clipes genéricos** (`ola_generico`, `ponte_generica`, 4 despedidas por motivo, `despedida_generica`, `reply_fallback_1`, `reply_fallback_2`) = **129 arquivos WAV** normalizados para pico **`0.89`**, além de suporte a `extraNames` via `DebugPanel.tsx` e grade clicável (`GET /api/bank/names`).
    - **Modo Bank-First (T9)**: Ato 1 (`greeting`) usa `ola_<slug>.wav/.mp3` do banco em todos os planos quando o nome existir (TTS ao vivo apenas se não estiver no banco); Ato 3 (`farewell`) usa sempre o banco (`0 TTS`); plano `15s` opera com `0 TTS` quando o nome está no banco; planos `30s`/`60s`/`familia` concentram elogio + conselho + pergunta do presente apenas no `bridge` (`1 TTS`).
+   - **Geração em Lote Batch-Safe (T10)**: `POST /api/admin/bank/generate` aceita `maxPerDay` (padrão `90`), pula arquivos já existentes (`> 500 bytes`) e retorna `{ gerados, restantes, retomarAmanha }` sem erro ao atingir o teto diário; `DebugPanel.tsx` exibe barra de progresso do lote e botão **"Continuar lote"**.
    - Painel `/admin` protegido por `ADMIN_TOKEN` com compradores (`asaas_buyers`), pagamentos Asaas, pais, indicações (5 -> 1), banco de áudios e exportação CSV segura.
 6. **Hardening Operacional & Resiliência**:
    - Rate limiters por IP em criação de PIX (`10 req/min`) e link de pagamento (`12 req/min`), além de `/api/santa/reply` e `/api/santa/audio`.
    - Self keep-alive ping a cada `4 minutos` (`keepAliveTimer.unref()`) para evitar cold start.
-   - `GET /api/health` expõe `firestoreConnected`, `ttsCallsToday` (contador diário de chamadas TTS ao vivo), chaves ativas e modelo/voz configurados.
+   - `GET /api/health` expõe `firestoreConnected`, `ttsCallsToday` (contador diário de chamadas TTS ao vivo), **`bankCount`**, **`bankMissing`**, chaves ativas e modelo/voz configurados.
    - Alertas operacionais automáticos via Resend (`sendOperationalAlertViaResend`) para `tts-429`, **`tts-daily-80` (> 80 chamadas TTS/dia)**, `asaas-webhook` e `pix-create`.
 
 ---
@@ -244,7 +245,7 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 ### 6.2. Mapa Completo de Rotas Backend (`server.ts`)
 | Método & Rota | Auth / Limite | Função |
 | :--- | :--- | :--- |
-| `GET /api/health` | Pública | Status das chaves Gemini (`keysConfigured`), `firestoreConnected`, **`ttsCallsToday`** e modelo/voz padrão ativos. |
+| `GET /api/health` | Pública | Status das chaves Gemini (`keysConfigured`), `firestoreConnected`, **`ttsCallsToday`**, **`bankCount`**, **`bankMissing`** e modelo/voz padrão ativos. |
 | `GET /api/pay/config` | Pública | Retorna `appUrl` resolvido e URLs Asaas por plano. |
 | `POST /api/pay/validate-token` | Token HMAC | Valida token de Link Mágico (`/?chamada=...`) ou Áudio (`/?audio=...`). |
 | `POST /api/pay/create-link` | Pública + Rate limit (`12/min`) | Cria Payment Link dinâmico na API Asaas (`/v3/paymentLinks`) ou retorna fallback. |
@@ -267,7 +268,7 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 | `GET /api/debug/tts`, `POST /api/debug/tts` | Dev / Debug | Testa banco em disco, cache e síntese Gemini TTS (`Algenib`, `Gacrux`, `Charon`, `Alnilam` ou `voice_*`). |
 | `POST /api/admin/send-digest` | `Authorization: Bearer <SECRET>` | Dispara imediatamente o digest pendente via Resend. |
 | `GET /api/admin/bank/list` | `x-admin-token` | Lista arquivos `.wav`/`.mp3` em `public/audio/bank/`. |
-| `POST /api/admin/bank/generate` | `x-admin-token` | Pré-gera os **9 clipes genéricos + 120 nomes (`TOP_NAMES`) + `extraNames`** em `public/audio/bank/*.wav` normalizados em `0.89`. |
+| `POST /api/admin/bank/generate` | `x-admin-token` | Pré-gera em lote (`maxPerDay`, padrão `90`, retomando após arquivos `> 500 bytes`) os **9 clipes genéricos + 120 nomes + `extraNames`** retornando `{ gerados, restantes, retomarAmanha }`. |
 | `GET /api/admin/overview` | `x-admin-token` | Retorna pagamentos, pais, indicações/créditos e arquivos do banco. |
 | `GET /api/admin/buyers` | `x-admin-token` | Lista compradores persistidos no Firestore (`asaas_buyers`) ou fallback em memória. |
 | `GET /api/admin/buyers/:paymentId` | `x-admin-token` | Detalha comprador, submissão da criança e status do grant de chamada. |

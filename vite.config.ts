@@ -4,12 +4,24 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {buildFaqSchemaJsonLd} from './src/data/faq';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'inject-faq-schema-jsonld',
+        transformIndexHtml(html: string) {
+          if (html.includes('id="faq-schema-jsonld"')) {
+            return html;
+          }
+          const jsonLd = JSON.stringify(buildFaqSchemaJsonLd()).replace(/<\/script/gi, '<\\/script');
+          const tag = `    <script id="faq-schema-jsonld" type="application/ld+json">${jsonLd}</script>\n`;
+          return html.replace('  </head>', `${tag}  </head>`);
+        },
+      },
       VitePWA({
         strategies: 'injectManifest',
         srcDir: 'src',

@@ -26,6 +26,7 @@ import {IncomingCallScreen} from './components/IncomingCallScreen';
 import {OfflineIndicator} from './components/OfflineIndicator';
 import {ParentPanel} from './components/ParentPanel';
 import {SnowfallBackground} from './components/SnowfallBackground';
+import {TrustFooter, TrustPageId, TrustPageScreen} from './components/TrustPages';
 import {VideoCallScreen} from './components/VideoCallScreen';
 import {
   AppScreen,
@@ -38,8 +39,10 @@ import {
   PlanId,
   PreparedAudioMagic,
   PreparedCallMedia,
+  PublicTrustConfig,
   SavedMagicItem,
 } from './types';
+import {buildFaqSchemaJsonLd, FAQ_ITEMS} from './data/faq';
 import {playSantaAudio, stopCurrentSantaVoice, unlockAudioContext} from './utils/audioEngine';
 
 const DEFAULT_CONFIG: CallConfig = {
@@ -58,6 +61,53 @@ const DEFAULT_ASAAS_LINKS: AsaasPlanLinks = {
   '60s': null,
   familia: null,
   audio: null,
+};
+
+const DEFAULT_TRUST_CONFIG: PublicTrustConfig = {
+  companyName: 'Portal Mágico do Polo Norte',
+  cnpj: null,
+  supportWhatsapp: null,
+  supportEmail: 'contato@noelchama.com.br',
+  verifiedCallsCount: 0,
+};
+
+function resolveTrustScreenFromPathname(): TrustPageId | null {
+  if (typeof window === 'undefined') return null;
+  const normalized = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (normalized === '/reembolso') return 'reembolso';
+  if (normalized === '/privacidade') return 'privacidade';
+  if (normalized === '/suporte') return 'suporte';
+  return null;
+}
+
+const TRUST_PAGE_SEO: Record<
+  'home' | TrustPageId,
+  {title: string; description: string; path: string}
+> = {
+  home: {
+    title: 'Ligação de Vídeo do Papai Noel Personalizada | Polo Norte',
+    description:
+      'Ligação de vídeo do Papai Noel personalizada pelo nome (cerca de 15s, 30s ou 60s) ou Áudio Mágico a partir de R$ 4,90. Direto no Safari e Chrome.',
+    path: '/',
+  },
+  reembolso: {
+    title: 'Garantia e Política de Reembolso | Chamada Mágica do Papai Noel',
+    description:
+      'Conheça nossa garantia de reembolso (Art. 49 do CDC) e reenvio imediato em caso de falha técnica na chamada de vídeo ou Áudio Mágico.',
+    path: '/reembolso',
+  },
+  privacidade: {
+    title: 'Política de Privacidade e LGPD | Chamada Mágica do Papai Noel',
+    description:
+      'Transparência LGPD: como protegemos os dados dos pais e das crianças, uso local da câmera PiP sem gravação e solicitação de exclusão.',
+    path: '/privacidade',
+  },
+  suporte: {
+    title: 'Suporte aos Pais & WhatsApp | Chamada Mágica do Papai Noel',
+    description:
+      'Atendimento direto via WhatsApp e e-mail para recuperar Link Mágico, confirmar Pix via Asaas e ajustar áudio no iPhone Safari ou Android Chrome.',
+    path: '/suporte',
+  },
 };
 
 const PENDING_CHECKOUT_KEY = 'santa_pending_checkout';
@@ -204,34 +254,6 @@ function decodeAudioMagicFromUrl(): {
     token,
   };
 }
-
-const HOME_FAQ_ITEMS: Array<{question: string; answer: string}> = [
-  {
-    question: 'Como funciona a ligação de vídeo do Papai Noel personalizada?',
-    answer:
-      'Os pais entram na Área dos Pais protegida por uma conta matemática simples, escolhem o plano e informam o nome da criança, idade, elogios da semana e um conselho carinhoso. Em poucos segundos o celular toca como uma videochamada real e o Papai Noel conversa chamando a criança pelo nome.',
-  },
-  {
-    question: 'O que é o plano Áudio Mágico de R$ 4,90 e qual a diferença para a chamada de vídeo?',
-    answer:
-      'O Áudio Mágico (R$ 4,90) gera apenas uma mensagem de voz personalizada do Papai Noel com o nome, elogio e conselho da criança, entregue por link para ouvir quando quiser, baixar e enviar no WhatsApp, sem chamada de vídeo. Já os planos a partir de R$ 9,90 fazem a ligação de vídeo completa na tela.',
-  },
-  {
-    question: 'Funciona no iPhone (Safari) e no Android (Chrome) sem baixar aplicativo?',
-    answer:
-      'Sim. Tudo funciona direto no navegador (Safari no iPhone e Chrome no Android) sem precisar instalar aplicativo pela App Store ou Google Play, com desbloqueio de áudio ao atender e botão Segurar para Falar compatível com iOS.',
-  },
-  {
-    question: 'Quais são todos os planos disponíveis?',
-    answer:
-      'Você pode escolher entre o Áudio Mágico (R$ 4,90, só voz por link), Chamada Rápida de 15s (R$ 9,90), Chamada Especial de 30s (R$ 19,90), Conversa Mágica interativa de 60s (R$ 29,90) e o Passe Família Ilimitado (R$ 39,90) para ligar para filhos, primos e sobrinhos até o Natal.',
-  },
-  {
-    question: 'Posso compartilhar o áudio ou a chamada para abrir em outro celular?',
-    answer:
-      'Sim. No Áudio Mágico você recebe um link pronto para compartilhar no WhatsApp ou baixar o arquivo. Nos planos de vídeo, o Painel dos Pais gera um Link Mágico para abrir a chamada personalizada em qualquer outro aparelho.',
-  },
-];
 
 function getFarewellSummaryText(farewellType: FarewellType): string {
   switch (farewellType) {
@@ -475,7 +497,18 @@ export default function App() {
 
   const [config, setConfig] = useState<CallConfig>(initialState.config);
   const [hasCustomConfig, setHasCustomConfig] = useState<boolean>(false);
-  const [screen, setScreen] = useState<AppScreen>(isDebugRoute ? 'call' : 'home');
+  const [screen, setScreen] = useState<AppScreen>(() => {
+    if (isDebugRoute) return 'call';
+    if (
+      !initialState.isAudioLink &&
+      !initialState.isVideoLink &&
+      !initialState.pagamentoOk
+    ) {
+      const trustRoute = resolveTrustScreenFromPathname();
+      if (trustRoute) return trustRoute;
+    }
+    return 'home';
+  });
   const [countdownSeconds, setCountdownSeconds] = useState<number>(10);
   const [preparedMedia, setPreparedMedia] = useState<PreparedCallMedia | null>(null);
   const [isPreparingCall, setIsPreparingCall] = useState<boolean>(false);
@@ -497,6 +530,7 @@ export default function App() {
   // Payment, Token, Parent Profile & Referrals state
   const [asaasLinks, setAsaasLinks] = useState<AsaasPlanLinks>(DEFAULT_ASAAS_LINKS);
   const [publicAppUrl, setPublicAppUrl] = useState<string>(() => resolveDefaultAppUrl());
+  const [trustConfig, setTrustConfig] = useState<PublicTrustConfig>(DEFAULT_TRUST_CONFIG);
   const [entitlementToken, setEntitlementToken] = useState<string | null>(null);
   const [paidPlanId, setPaidPlanId] = useState<PlanId | null>(null);
   const [referrerId] = useState<string | null>(initialState.referrerId);
@@ -559,12 +593,80 @@ export default function App() {
   }, [screen]);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const scriptId = 'faq-schema-jsonld';
+    const existing = document.head.querySelector<HTMLScriptElement>(`script#${scriptId}`);
+    const scriptEl = existing ?? document.createElement('script');
+    const createdHere = !existing;
+    scriptEl.id = scriptId;
+    scriptEl.type = 'application/ld+json';
+    scriptEl.textContent = JSON.stringify(buildFaqSchemaJsonLd(FAQ_ITEMS));
+    if (createdHere) {
+      document.head.appendChild(scriptEl);
+    }
+    return () => {
+      if (createdHere && scriptEl.parentNode) {
+        scriptEl.parentNode.removeChild(scriptEl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     entitlementTokenRef.current = entitlementToken;
   }, [entitlementToken]);
 
   useEffect(() => {
     cameraFacingModeRef.current = cameraFacingMode;
   }, [cameraFacingMode]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const trustRoute = resolveTrustScreenFromPathname();
+      setScreen(trustRoute ?? 'home');
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const seoKey: 'home' | TrustPageId =
+      screen === 'reembolso' || screen === 'privacidade' || screen === 'suporte' ? screen : 'home';
+    const meta = TRUST_PAGE_SEO[seoKey];
+    document.title = meta.title;
+    const descEl = document.head.querySelector<HTMLMetaElement>('meta[name="description"]');
+    if (descEl) {
+      descEl.content = meta.description;
+    }
+    const base = publicAppUrl.replace(/\/$/, '');
+    const canonicalUrl = `${base}${meta.path}`;
+    const canonicalEl = document.head.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (canonicalEl) {
+      canonicalEl.href = canonicalUrl;
+    }
+  }, [screen, publicAppUrl]);
+
+  const navigateTrustPage = useCallback((page: TrustPageId) => {
+    if (typeof window !== 'undefined') {
+      const nextPath = `/${page}`;
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState({trustPage: page}, '', nextPath);
+      }
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    }
+    setScreen(page);
+  }, []);
+
+  const navigateHomeFromTrust = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname !== '/') {
+        window.history.pushState({}, '', '/');
+      }
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    }
+    setScreen('home');
+  }, []);
 
   const handleConfigChange = (next: CallConfig) => {
     setConfig(next);
@@ -815,9 +917,10 @@ export default function App() {
   useEffect(() => {
     void fetch('/api/pay/config')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: {appUrl?: string; links?: AsaasPlanLinks} | null) => {
+      .then((data: {appUrl?: string; links?: AsaasPlanLinks; trust?: PublicTrustConfig} | null) => {
         if (data?.links) setAsaasLinks(data.links);
         if (data?.appUrl) setPublicAppUrl(data.appUrl);
+        if (data?.trust) setTrustConfig(data.trust);
       })
       .catch(() => undefined);
 
@@ -1821,6 +1924,7 @@ export default function App() {
             config={config}
             hasCustomConfig={hasCustomConfig}
             showDebugButton={canUseDebugMode}
+            trust={trustConfig}
             onUnlockParent={() => {
               setPrepareError(null);
               setScreen('parent');
@@ -1862,7 +1966,7 @@ export default function App() {
 
           <section
             aria-labelledby="faq-home-heading"
-            className="relative z-10 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-4 pb-14"
+            className="relative z-10 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-4 pb-10"
           >
             <div className="rounded-3xl border border-white/10 bg-[#13151C]/90 backdrop-blur-md p-6 sm:p-8 space-y-5 shadow-2xl">
               <div className="space-y-1">
@@ -1880,7 +1984,7 @@ export default function App() {
               </div>
 
               <div className="divide-y divide-white/10">
-                {HOME_FAQ_ITEMS.map((item) => (
+                {FAQ_ITEMS.map((item) => (
                   <details key={item.question} className="group py-3.5">
                     <summary className="list-none flex items-center justify-between gap-4 cursor-pointer text-sm sm:text-base font-semibold text-[#F7F4EC] hover:text-[#F5D97E] transition-colors">
                       <span>{item.question}</span>
@@ -1897,7 +2001,22 @@ export default function App() {
               </div>
             </div>
           </section>
+
+          <TrustFooter
+            trust={trustConfig}
+            onNavigateTrust={navigateTrustPage}
+            showParentButton={false}
+          />
         </>
+      )}
+
+      {(screen === 'reembolso' || screen === 'privacidade' || screen === 'suporte') && (
+        <TrustPageScreen
+          page={screen}
+          trust={trustConfig}
+          onBackHome={navigateHomeFromTrust}
+          onNavigateTrust={navigateTrustPage}
+        />
       )}
 
       {screen === 'my-magics' && (

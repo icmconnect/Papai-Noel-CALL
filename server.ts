@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import type {VercelRequest, VercelResponse} from '@vercel/node';
 import crypto from 'crypto';
 import express, {type Request, type Response} from 'express';
 import fs from 'fs';
@@ -13,6 +14,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+const isVercel = Boolean(process.env.VERCEL);
 
 const GEMINI_TEXT_MODEL = 'gemini-2.5-flash';
 const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
@@ -1237,6 +1239,80 @@ function listAudioBankFiles(): Array<{
     }
   }
   return files.sort((a, b) => a.filename.localeCompare(b.filename));
+}
+
+const GENERIC_BANK_CLIPS: ReadonlyArray<{filename: string; text: string}> = [
+  {
+    filename: 'ola_generico.wav',
+    text: 'Olá! Que alegria enorme ver você aqui na nossa chamada mágica do Polo Norte!',
+  },
+  {
+    filename: 'ponte_generica.wav',
+    text: 'Continue sendo uma criança tão especial... qual presente você mais quer ganhar neste Natal?',
+  },
+  {
+    filename: 'despedida_mamae.wav',
+    text: 'A Mamãe Noel está me chamando para tomar leite quentinho! Um beijo e Feliz Natal!',
+  },
+  {
+    filename: 'despedida_duendes.wav',
+    text: 'Os duendes estão fazendo a maior bagunça na fábrica! Um abraço e Feliz Natal!',
+  },
+  {
+    filename: 'despedida_renas.wav',
+    text: 'O Rodolfo e as renas já estão prontos no trenó para decolar! Feliz Natal!',
+  },
+  {
+    filename: 'despedida_carta.wav',
+    text: 'Chegou uma pilha mágica de cartinhas urgentes no Polo Norte! Feliz Natal!',
+  },
+  {
+    filename: 'despedida_generica.wav',
+    text: 'Já preciso voltar para a oficina mágica aqui no Polo Norte! Um beijo e Feliz Natal!',
+  },
+  {
+    filename: 'reply_fallback_1.wav',
+    text: 'Ah, que legal! Me conta mais sobre isso!',
+  },
+  {
+    filename: 'reply_fallback_2.wav',
+    text: 'Entendi! E o que mais você quer me contar hoje?',
+  },
+];
+
+function getAudioBankHealthStats(): {
+  bankCount: number;
+  bankMissing: number;
+  bankExpectedTotal: number;
+} {
+  const validFiles = listAudioBankFiles().filter((f) => f.sizeBytes > 500);
+  const validSet = new Set(validFiles.map((f) => f.filename));
+
+  let bankMissing = 0;
+  for (const clip of GENERIC_BANK_CLIPS) {
+    const base = clip.filename.replace(/\.(wav|mp3)$/i, '');
+    if (!validSet.has(`${base}.wav`) && !validSet.has(`${base}.mp3`)) {
+      bankMissing += 1;
+    }
+  }
+  for (const name of TOP_NAMES) {
+    const slug = normalizeAudioBankSlug(name);
+    if (!slug) continue;
+    if (
+      !validSet.has(`ola_${slug}.wav`) &&
+      !validSet.has(`ola_${slug}.mp3`) &&
+      !validSet.has(`${slug}.wav`) &&
+      !validSet.has(`${slug}.mp3`)
+    ) {
+      bankMissing += 1;
+    }
+  }
+
+  return {
+    bankCount: validFiles.length,
+    bankMissing,
+    bankExpectedTotal: GENERIC_BANK_CLIPS.length + TOP_NAMES.length,
+  };
 }
 
 function requireAdminToken(req: Request, res: Response): boolean {
@@ -2588,12 +2664,123 @@ function resolvePublicBaseUrl(req: Request): string {
   return resolveOfficialDomainUrl(req);
 }
 
-function applyAppUrlToHtml(html: string, baseUrl: string): string {
-  return html
+function normalizeSupportWhatsapp(raw?: string): string | null {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 15) return null;
+  return digits.startsWith('55') || digits.length >= 12 ? digits : `55${digits}`;
+}
+
+function getVerifiedPaidCallsCount(): number {
+  const seenIds = new Set<string>();
+  for (const [paymentId, rec] of paidPayments.entries()) {
+    if (
+      isAsaasPaidStatus(rec.status) &&
+      !paymentId.startsWith('debug_') &&
+      !paymentId.startsWith('credit_')
+    ) {
+      seenIds.add(paymentId);
+    }
+  }
+  for (const [paymentId, rec] of asaasBuyersFallbackMap.entries()) {
+    if (
+      isAsaasPaidStatus(rec.status) &&
+      !paymentId.startsWith('debug_') &&
+      !paymentId.startsWith('credit_')
+    ) {
+      seenIds.add(paymentId);
+    }
+  }
+  return seenIds.size;
+}
+
+function getPublicTrustConfig() {
+  const companyName = (process.env.PUBLIC_LEGAL_NAME || 'Portal Mágico do Polo Norte').trim();
+  const cnpj = (process.env.PUBLIC_CNPJ || '').trim() || null;
+  const supportWhatsapp = normalizeSupportWhatsapp(process.env.SUPPORT_WHATSAPP);
+  const supportEmail = (
+    process.env.SUPPORT_EMAIL ||
+    process.env.OWNER_EMAIL ||
+    'contato@noelchama.com.br'
+  ).trim();
+  return {
+    companyName,
+    cnpj,
+    supportWhatsapp,
+    supportEmail,
+    verifiedCallsCount: getVerifiedPaidCallsCount(),
+  };
+}
+
+const ROUTE_SEO_META: Record<string, {title: string; description: string; path: string}> = {
+  '/reembolso': {
+    title: 'Garantia e Política de Reembolso | Chamada Mágica do Papai Noel',
+    description:
+      'Conheça nossa garantia de reembolso (Art. 49 do CDC) e reenvio imediato em caso de falha técnica na chamada de vídeo ou Áudio Mágico.',
+    path: '/reembolso',
+  },
+  '/privacidade': {
+    title: 'Política de Privacidade e LGPD | Chamada Mágica do Papai Noel',
+    description:
+      'Transparência LGPD: como protegemos os dados dos pais e das crianças, uso local da câmera PiP sem gravação e solicitação de exclusão.',
+    path: '/privacidade',
+  },
+  '/suporte': {
+    title: 'Suporte aos Pais & WhatsApp | Chamada Mágica do Papai Noel',
+    description:
+      'Atendimento direto via WhatsApp e e-mail para recuperar Link Mágico, confirmar Pix via Asaas e ajustar áudio no iPhone Safari ou Android Chrome.',
+    path: '/suporte',
+  },
+};
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function applyAppUrlToHtml(html: string, baseUrl: string, reqPath = '/'): string {
+  let out = html
     .replace(/https:\/\/chamada-papai-noel\.onrender\.com/g, baseUrl)
     .replace(/https:\/\/noelchama\.com\.br/g, baseUrl)
     .replace(/content="\/santa-avatar\.png"/g, `content="${baseUrl}/santa-avatar.png"`)
-    .replace(/"image":\s*"\/santa-avatar\.png"/g, `"image": "${baseUrl}/santa-avatar.png"`);
+    .replace(/"image":\s*"\/santa-avatar\.png"/g, `"image": "${baseUrl}/santa-avatar.png"`)
+    .replace(/content="\/videos\/santa-hello\.mp4"/g, `content="${baseUrl}/videos/santa-hello.mp4"`);
+
+  const routeMeta = ROUTE_SEO_META[reqPath];
+  if (routeMeta) {
+    const pageUrl = `${baseUrl}${routeMeta.path}`;
+    const safeTitle = escapeHtmlAttr(routeMeta.title);
+    const safeDesc = escapeHtmlAttr(routeMeta.description);
+    out = out
+      .replace(/<title>[\s\S]*?<\/title>/, `<title>${safeTitle}</title>`)
+      .replace(
+        /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/,
+        `<meta name="description" content="${safeDesc}" />`
+      )
+      .replace(
+        /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/,
+        `<meta property="og:title" content="${safeTitle}" />`
+      )
+      .replace(
+        /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/,
+        `<meta property="og:description" content="${safeDesc}" />`
+      )
+      .replace(
+        /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/,
+        `<meta name="twitter:title" content="${safeTitle}" />`
+      )
+      .replace(
+        /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/,
+        `<meta name="twitter:description" content="${safeDesc}" />`
+      )
+      .replace(
+        /<link\s+rel="canonical"\s+href="[^"]*"\s*\/?>/,
+        `<link rel="canonical" href="${pageUrl}" />`
+      )
+      .replace(
+        /<meta\s+property="og:url"\s+content="[^"]*"\s*\/?>/,
+        `<meta property="og:url" content="${pageUrl}" />`
+      );
+  }
+  return out;
 }
 
 function applyAppUrlToLlmsTxt(txt: string, baseUrl: string): string {
@@ -2829,11 +3016,11 @@ const checkPayLinkRateLimit = createIpRateLimiter(
   'Muitas solicitações de checkout em seguida. Aguarde um minuto e tente novamente.'
 );
 
-async function startServer() {
+async function createApp() {
   const app = express();
   app.set('trust proxy', 1);
 
-  if (!digestTimerStarted) {
+  if (!isVercel && !digestTimerStarted) {
     digestTimerStarted = true;
     setInterval(() => {
       void sendDailyDigestViaResend();
@@ -2916,6 +3103,24 @@ async function startServer() {
     <changefreq>daily</changefreq>
     <priority>1.0</priority>
   </url>
+  <url>
+    <loc>${baseUrl}/reembolso</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.6</priority>
+  </url>
+  <url>
+    <loc>${baseUrl}/privacidade</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.6</priority>
+  </url>
+  <url>
+    <loc>${baseUrl}/suporte</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
 </urlset>
 `;
     res.type('application/xml; charset=utf-8').send(xml);
@@ -2938,11 +3143,15 @@ async function startServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     refreshTtsDailyCounterDate();
+    const bankStats = getAudioBankHealthStats();
     res.json({
       ok: true,
       keysConfigured: getConfiguredApiKeys().length,
       firestoreConnected: Boolean(getFirestoreDb()),
       ttsCallsToday: ttsCallsTodayCount,
+      bankCount: bankStats.bankCount,
+      bankMissing: bankStats.bankMissing,
+      bankExpectedTotal: bankStats.bankExpectedTotal,
       textModel: GEMINI_TEXT_MODEL,
       ttsModel: resolveSantaTtsModel(),
       ttsVoice: resolveSantaTtsVoice(),
@@ -2953,6 +3162,7 @@ async function startServer() {
     res.json({
       appUrl: resolveOfficialDomainUrl(req),
       links: getAsaasPlanLinks(),
+      trust: getPublicTrustConfig(),
     });
   });
 
@@ -4019,70 +4229,28 @@ async function startServer() {
       createRequestAbortController(req, res);
 
     try {
-      const body = (req.body || {}) as {overwrite?: boolean; extraNames?: string[] | string};
+      const body = (req.body || {}) as {
+        overwrite?: boolean;
+        extraNames?: string[] | string;
+        maxPerDay?: number;
+      };
       const overwrite = Boolean(body.overwrite);
+      const hasExplicitMaxPerDay =
+        body.maxPerDay !== undefined &&
+        body.maxPerDay !== null &&
+        Number.isFinite(Number(body.maxPerDay)) &&
+        Number(body.maxPerDay) > 0;
+      const maxPerDay = hasExplicitMaxPerDay ? Math.floor(Number(body.maxPerDay)) : 90;
+
       const bankDir = getAudioBankDirectory();
       fs.mkdirSync(bankDir, {recursive: true});
 
-      const genericClips: Array<{filename: string; text: string}> = [
-        {
-          filename: 'ola_generico.wav',
-          text: prepareSantaSpeechScript(
-            'Olá! Que alegria enorme ver você aqui na nossa chamada mágica do Polo Norte!',
-            180
-          ),
-        },
-        {
-          filename: 'ponte_generica.wav',
-          text: prepareSantaSpeechScript(
-            'Continue sendo uma criança tão especial... qual presente você mais quer ganhar neste Natal?',
-            180
-          ),
-        },
-        {
-          filename: 'despedida_mamae.wav',
-          text: prepareSantaSpeechScript(
-            'A Mamãe Noel está me chamando para tomar leite quentinho! Um beijo e Feliz Natal!',
-            180
-          ),
-        },
-        {
-          filename: 'despedida_duendes.wav',
-          text: prepareSantaSpeechScript(
-            'Os duendes estão fazendo a maior bagunça na fábrica! Um abraço e Feliz Natal!',
-            180
-          ),
-        },
-        {
-          filename: 'despedida_renas.wav',
-          text: prepareSantaSpeechScript(
-            'O Rodolfo e as renas já estão prontos no trenó para decolar! Feliz Natal!',
-            180
-          ),
-        },
-        {
-          filename: 'despedida_carta.wav',
-          text: prepareSantaSpeechScript(
-            'Chegou uma pilha mágica de cartinhas urgentes no Polo Norte! Feliz Natal!',
-            180
-          ),
-        },
-        {
-          filename: 'despedida_generica.wav',
-          text: prepareSantaSpeechScript(
-            'Já preciso voltar para a oficina mágica aqui no Polo Norte! Um beijo e Feliz Natal!',
-            180
-          ),
-        },
-        {
-          filename: 'reply_fallback_1.wav',
-          text: prepareSantaSpeechScript('Ah, que legal! Me conta mais sobre isso!', 180),
-        },
-        {
-          filename: 'reply_fallback_2.wav',
-          text: prepareSantaSpeechScript('Entendi! E o que mais você quer me contar hoje?', 180),
-        },
-      ];
+      const genericClips: Array<{filename: string; text: string}> = GENERIC_BANK_CLIPS.map(
+        (clip) => ({
+          filename: clip.filename,
+          text: prepareSantaSpeechScript(clip.text, 180),
+        })
+      );
 
       const seenSlugs = new Set<string>();
       const nameClips: Array<{filename: string; text: string}> = [];
@@ -4122,8 +4290,19 @@ async function startServer() {
       let gerados = 0;
       let pulados = 0;
       let falhas = 0;
+      let hitDailyLimit = false;
       const failures: Array<{filename: string; reason: string}> = [];
       let didSynthesizeBefore = false;
+
+      const isExistingReadyClip = (targetPath: string): boolean => {
+        if (!fs.existsSync(targetPath)) return false;
+        try {
+          const stat = fs.statSync(targetPath);
+          return stat.isFile() && stat.size > 500;
+        } catch {
+          return false;
+        }
+      };
 
       for (const clip of allClips) {
         if (routeAbortController.signal.aborted || res.writableEnded) {
@@ -4138,16 +4317,17 @@ async function startServer() {
           continue;
         }
 
-        if (!overwrite && fs.existsSync(targetPath)) {
-          try {
-            const stat = fs.statSync(targetPath);
-            if (stat.isFile() && stat.size > 500) {
-              pulados += 1;
-              continue;
-            }
-          } catch {
-            // Re-generate unreadable file
-          }
+        if (!overwrite && isExistingReadyClip(targetPath)) {
+          pulados += 1;
+          continue;
+        }
+
+        refreshTtsDailyCounterDate();
+        const reachedBatchMax = gerados >= maxPerDay;
+        const reachedProjectDailyCap = !hasExplicitMaxPerDay && ttsCallsTodayCount >= maxPerDay;
+        if (reachedBatchMax || reachedProjectDailyCap) {
+          hitDailyLimit = true;
+          break;
         }
 
         if (didSynthesizeBefore) {
@@ -4171,10 +4351,21 @@ async function startServer() {
         }
 
         if (!synth.audioBase64) {
+          const errMsg = synth.ttsError || 'Falha na síntese TTS.';
+          const isQuota429 = /429|RESOURCE_EXHAUSTED|limite|cota/i.test(errMsg);
+          if (isQuota429) {
+            hitDailyLimit = true;
+            failures.push({
+              filename: safeFilename,
+              reason: errMsg,
+            });
+            falhas += 1;
+            break;
+          }
           falhas += 1;
           failures.push({
             filename: safeFilename,
-            reason: synth.ttsError || 'Falha na síntese TTS.',
+            reason: errMsg,
           });
           continue;
         }
@@ -4197,11 +4388,25 @@ async function startServer() {
         return;
       }
 
+      let restantes = 0;
+      for (const clip of allClips) {
+        const safeFilename = path.basename(clip.filename);
+        const targetPath = path.resolve(bankDir, safeFilename);
+        if (!targetPath.startsWith(bankDir + path.sep)) continue;
+        if (!isExistingReadyClip(targetPath)) {
+          restantes += 1;
+        }
+      }
+
+      const retomarAmanha = hitDailyLimit && restantes > 0;
       const files = listAudioBankFiles();
       res.json({
         gerados,
         pulados,
         falhas,
+        restantes,
+        retomarAmanha,
+        maxPerDay,
         totalSolicitados: allClips.length,
         custoEstimadoBRL: Number((gerados * 0.012).toFixed(3)),
         files,
@@ -5796,7 +6001,7 @@ REGRAS OBRIGATÓRIAS:
 
   app.use('/audio/bank', express.static(getAudioBankDirectory()));
 
-  if (!isProd) {
+  if (!isProd && !isVercel) {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {middlewareMode: true},
@@ -5817,22 +6022,28 @@ REGRAS OBRIGATÓRIAS:
         const template = fs.readFileSync(indexPath, 'utf-8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, template);
         const baseUrl = resolveOfficialDomainUrl(req);
+        const reqPathname = (req.originalUrl || '/').split('?')[0].replace(/\/+$/, '') || '/';
         res
           .status(200)
           .set({'Content-Type': 'text/html; charset=utf-8'})
-          .end(applyAppUrlToHtml(transformed, baseUrl));
+          .end(applyAppUrlToHtml(transformed, baseUrl, reqPathname));
       } catch (err) {
         next(err);
       }
     });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    const publicPath = path.resolve(__dirname, 'public');
     app.use(express.static(distPath, {index: false}));
+    app.use(express.static(publicPath, {index: false}));
     app.get('*', (req: Request, res: Response) => {
-      const indexFile = path.join(distPath, 'index.html');
+      const distIndex = path.join(distPath, 'index.html');
+      const rootIndex = path.resolve(__dirname, 'index.html');
+      const indexFile = fs.existsSync(distIndex) ? distIndex : rootIndex;
       if (fs.existsSync(indexFile)) {
         const baseUrl = resolveOfficialDomainUrl(req);
-        const html = applyAppUrlToHtml(fs.readFileSync(indexFile, 'utf8'), baseUrl);
+        const reqPathname = (req.originalUrl || '/').split('?')[0].replace(/\/+$/, '') || '/';
+        const html = applyAppUrlToHtml(fs.readFileSync(indexFile, 'utf8'), baseUrl, reqPathname);
         res.type('text/html; charset=utf-8').send(html);
       } else {
         res.status(404).send('Build não encontrado.');
@@ -5840,18 +6051,37 @@ REGRAS OBRIGATÓRIAS:
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Chamada Mágica do Papai Noel running on http://0.0.0.0:${PORT}`);
-
-    // Lightweight self keep-alive ping every 4 minutes to avoid cold-start sleep
-    const keepAliveTimer = setInterval(() => {
-      fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => undefined);
-    }, 4 * 60 * 1000);
-    keepAliveTimer.unref();
-  });
+  return app;
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+let appPromise: Promise<express.Express> | null = null;
+function getApp(): Promise<express.Express> {
+  if (!appPromise) {
+    appPromise = createApp();
+  }
+  return appPromise;
+}
+
+if (!isVercel) {
+  getApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Chamada Mágica do Papai Noel running on http://0.0.0.0:${PORT}`);
+
+        // Lightweight self keep-alive ping every 4 minutes to avoid cold-start sleep
+        const keepAliveTimer = setInterval(() => {
+          fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => undefined);
+        }, 4 * 60 * 1000);
+        keepAliveTimer.unref();
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const app = await getApp();
+  return app(req as unknown as Request, res as unknown as Response);
+}

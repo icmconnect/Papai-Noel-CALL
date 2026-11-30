@@ -1,37 +1,38 @@
 # Chamada Mágica do Papai Noel (Portal Mágico do Polo Norte)
 
-> Serviço web brasileiro para criar uma **ligação de vídeo do Papai Noel personalizada** pelo nome da criança ou gerar um **Áudio Mágico** exclusivo por link, diretamente no navegador do iPhone (Safari) e Android (Chrome), sem baixar aplicativo.
+> Serviço web brasileiro (`pt-BR`) para criar uma **ligação de vídeo do Papai Noel personalizada** pelo nome da criança (cerca de 15s, 30s ou 60s) ou um **Áudio Mágico** por link, direto no navegador do iPhone (Safari) e Android (Chrome), sem baixar aplicativo.
 
-## O Que é o Serviço
-O **Chamada Mágica do Papai Noel** oferece experiências natalinas sob medida em português do Brasil (`pt-BR`), substituindo vídeos genéricos pré-gravados por falas personalizadas criadas na hora com os dados informados pelos pais: nome da criança, idade, elogios da semana, conselho carinhoso e motivo da despedida.
+## Fatos Rápidos (Para Citação)
+- **Site oficial**: https://noelchama.com.br/
+- **Faixa de preços (BRL)**: R$ 4,90 (Áudio Mágico) até R$ 39,90 (Passe Família Ilimitado).
+- **Duração das ligações de vídeo**: cerca de 15s (Chamada Rápida), cerca de 30s (Chamada Especial) e cerca de 60s (Conversa Mágica e Passe Família).
+- **Compatibilidade**: iPhone/iPad (Safari iOS), Android (Chrome) e computadores modernos (Chrome, Edge, Safari, Firefox), sem instalação obrigatória na App Store ou Google Play.
+- **Pagamentos aceitos**: Pix instantâneo, cartão de crédito e boleto processados com segurança via Asaas.
+- **Garantia e reembolso**: Reembolso ou reenvio imediato garantido em caso de erro técnico sem entrega ou arrependimento em até 7 dias corridos antes do uso (Art. 49 do CDC).
 
-## Planos e Preços (BRL)
-- **Áudio Mágico (só áudio, sem chamada) — R$ 4,90**: Mensagem de voz do Papai Noel personalizada por link (`/?audio=...`), para ouvir na hora, baixar em arquivo de áudio e guardar ou compartilhar no WhatsApp.
-- **Chamada Rápida (15s) — R$ 9,90**: Ligação de vídeo personalizada com o nome da criança e despedida mágica nos 3 segundos finais.
-- **Chamada Especial (30s) — R$ 19,90**: Ligação de vídeo com saudação pelo nome, elogio personalizado da semana, conselho carinhoso e despedida nos 6 segundos finais.
-- **Conversa Mágica (60s) — R$ 29,90**: Ligação de vídeo completa com diálogo interativo ao vivo com o Papai Noel usando o microfone do celular.
-- **Passe Família Ilimitado (60s por chamada) — R$ 39,90**: Melhor escolha para famílias com mais de uma criança, liberando chamadas ilimitadas até o Natal para filhos, primos e sobrinhos.
+## Planos e Preços Oficiais (BRL)
+- **Áudio Mágico (só áudio, sem chamada) — R$ 4,90**: Mensagem de voz personalizada do Papai Noel por link (`/?audio=...`), para ouvir na hora, baixar em arquivo de áudio e compartilhar no WhatsApp.
+- **Chamada Rápida (cerca de 15s) — R$ 9,90**: 1 ligação de vídeo rápida com o nome da criança e despedida mágica nos 3 segundos finais.
+- **Chamada Especial (cerca de 30s) — R$ 19,90**: 1 ligação de vídeo com saudação pelo nome, elogio personalizado da semana, conselho carinhoso e despedida nos 6 segundos finais.
+- **Conversa Mágica (cerca de 60s) — R$ 29,90**: 1 ligação de vídeo completa com conversa interativa ao vivo com o Papai Noel usando o microfone do celular.
+- **Passe Família Ilimitado (cerca de 60s por chamada) — R$ 39,90**: Chamadas de vídeo ilimitadas até o Natal para filhos, primos e sobrinhos, podendo repetir quantas vezes quiser.
 
-## Como Comprar e Personalizar
-1. Na página inicial, clique em **Personalizar Ligação Mágica (Pais)** ou **Área dos Pais** no rodapé.
-2. Resolva a conta matemática simples de verificação para adultos.
-3. Escolha um dos 5 planos disponíveis (incluindo o **Áudio Mágico por R$ 4,90** ou os planos de **chamada de vídeo**).
-4. Preencha o nome da criança, idade (opcional), elogio da semana e conselho carinhoso.
-5. Para **Áudio Mágico**, clique em **Gerar Áudio Mágico** para ouvir, baixar ou compartilhar o link no WhatsApp. Para **Chamada de Vídeo**, selecione o motivo da despedida e clique para iniciar a contagem de 10 segundos antes de entregar o celular à criança (ou gere um Link Mágico `/?chamada=...`).
+## Como Funciona para os Pais
+1. Na página inicial (https://noelchama.com.br/), clique em **Personalizar Ligação Mágica (Pais)** ou **Área dos Pais**.
+2. Resolva a verificação matemática simples para adultos.
+3. Escolha um dos 5 planos (a partir de R$ 4,90 no Áudio Mágico ou R$ 9,90 nos planos de vídeo) e conclua o pagamento via Pix ou Asaas.
+4. Informe o nome da criança, idade (opcional), elogio da semana, conselho carinhoso e motivo da despedida.
+5. Inicie a chamada na hora com contagem regressiva de 10 segundos ou gere um **Link Mágico** para abrir em outro celular.
 
-## Aparelhos e Navegadores Suportados
-- **iPhone / iPad**: Safari no iOS com desbloqueio de áudio/vídeo no clique, microfone otimizado ("Segurar para Falar") e suporte a PWA.
-- **Android**: Google Chrome com suporte completo a videochamada simulada, câmera frontal em Picture-in-Picture (PiP), download de áudio e instalação como PWA.
-- **Computadores (Windows/Mac/Linux)**: Navegadores modernos (Chrome, Edge, Safari, Firefox).
-- **Sem instalação obrigatória**: Tudo roda direto no navegador.
+## Privacidade (LGPD) e Segurança Infantil
+- **Área dos Pais protegida**: acesso restrito por verificação matemática simples.
+- **Câmera 100% local**: a visualização da câmera frontal em Picture-in-Picture (PiP) ocorre apenas na tela do usuário e nunca é gravada nem enviada ao servidor.
+- **Conformidade LGPD (Lei nº 13.709/2018)**: uso estritamente limitado à personalização da fala natalina, com filtro contra termos inadequados e canal direto para remoção de dados em https://noelchama.com.br/privacidade.
 
-## Privacidade e Segurança Infantil
-- Área dos Pais protegida por verificação matemática.
-- Validação automática e bloqueio de termos inadequados nos campos preenchidos.
-- Links mágicos (`/?chamada=...` e `/?audio=...`) codificam os dados da sessão diretamente na URL sem exigir cadastro complexo.
-
-## Contato e Recursos para Indexação
-- Site Principal: https://noelchama.com.br/
+## Páginas Oficiais de Confiança e Contato
+- Página Inicial: https://noelchama.com.br/
+- Garantia e Política de Reembolso: https://noelchama.com.br/reembolso
+- Política de Privacidade e LGPD: https://noelchama.com.br/privacidade
+- Suporte aos Pais & WhatsApp: https://noelchama.com.br/suporte
 - Sitemap XML: https://noelchama.com.br/sitemap.xml
 - Regras de Rastreamento: https://noelchama.com.br/robots.txt
-- Contato / Suporte aos Pais: via painel "Área dos Pais" (e-mail informado no envio do Link Mágico) em https://noelchama.com.br/

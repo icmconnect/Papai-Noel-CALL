@@ -7,11 +7,10 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
-  Star,
   Video,
   X,
 } from 'lucide-react';
-import {CallConfig, PLANS} from '../types';
+import {CallConfig, PLANS, PublicTrustConfig} from '../types';
 import {playMagicBellsSound} from '../utils/audioEngine';
 import {PWAInstallButton} from './PWAInstallButton';
 
@@ -19,6 +18,7 @@ interface HomeScreenProps {
   config: CallConfig;
   hasCustomConfig: boolean;
   showDebugButton?: boolean;
+  trust?: PublicTrustConfig;
   onUnlockParent: () => void;
   onOpenDebugPanel: () => void;
   onStartPreparedCall: () => void;
@@ -49,6 +49,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   config,
   hasCustomConfig,
   showDebugButton = true,
+  trust,
   onUnlockParent,
   onOpenDebugPanel,
   onStartPreparedCall,
@@ -326,23 +327,31 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </div>
             )}
 
-            {/* Discreet Social Proof */}
+            {/* Verifiable Trust & Payment Proof */}
             <div className="pt-2 flex flex-wrap items-center justify-center lg:justify-start gap-2 text-xs sm:text-sm text-[#D7D2C5]/90">
-              <Star className="w-4 h-4 text-[#F5D97E] fill-[#F5D97E] shrink-0" aria-hidden="true" />
-              <span className="tabular-nums">
-                +12.400 crianças já conversaram com o Papai Noel este ano
-              </span>
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+              {trust && trust.verifiedCallsCount >= 5 && (
+                <>
+                  <span className="tabular-nums font-medium text-[#F7F4EC]">
+                    {trust.verifiedCallsCount} chamadas verificadas
+                  </span>
+                  <span aria-hidden="true" className="text-[#D4AF37]">
+                    ·
+                  </span>
+                </>
+              )}
+              <span>Pagamento seguro via Pix e Cartão (Asaas)</span>
               <span aria-hidden="true" className="text-[#D4AF37]">
                 ·
               </span>
-              <span className="font-semibold text-[#F5D97E] tabular-nums">Avaliação 4.9★</span>
+              <span className="font-medium text-[#F5D97E]">Garantia de reembolso</span>
             </div>
           </div>
         </div>
       </main>
 
-      {/* Footer with "Área dos Pais" Button */}
-      <footer className="relative z-10 w-full max-w-6xl mx-auto px-5 sm:px-8 pb-safe py-5 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4">
+      {/* Hero Bottom Bar with "Área dos Pais" Button */}
+      <div className="relative z-10 w-full max-w-6xl mx-auto px-5 sm:px-8 py-5 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4">
         <p className="text-xs text-[#A39E91] text-center sm:text-left">
           Chamada Mágica do Papai Noel · Compatível com iPhone Safari e Android Chrome
         </p>
@@ -355,7 +364,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <Lock className="w-4 h-4 text-[#D4AF37]" aria-hidden="true" />
           <span className="whitespace-nowrap">Área dos Pais</span>
         </button>
-      </footer>
+      </div>
 
       {/* Cinematic "Nice List" Confirmed Modal (O Momento Uau) */}
       {listState === 'confirmed' && (

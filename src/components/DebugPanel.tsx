@@ -80,6 +80,13 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [overwriteBank, setOverwriteBank] = useState(false);
   const [extraNamesInput, setExtraNamesInput] = useState('');
+  const [maxPerDay, setMaxPerDay] = useState<number>(90);
+  const [bankHealthStats, setBankHealthStats] = useState<{
+    bankCount: number;
+    bankMissing: number;
+    bankExpectedTotal: number;
+    ttsCallsToday: number;
+  } | null>(null);
   const [bankFiles, setBankFiles] = useState<AudioBankFileItem[]>([]);
   const [bankNamesInfo, setBankNamesInfo] = useState<{
     totalNames: number;
@@ -155,24 +162,40 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
     }
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    void verifyAdminSessionToken(adminToken);
-    void loadBankNames();
-
-    fetch('/api/health')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: {ttsVoice?: string} | null) => {
-        if (!active || !data?.ttsVoice) return;
+  const loadHealthStats = useCallback(async () => {
+    try {
+      const res = await fetch('/api/health');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ttsVoice?: string;
+        bankCount?: number;
+        bankMissing?: number;
+        bankExpectedTotal?: number;
+        ttsCallsToday?: number;
+      };
+      if (data?.ttsVoice) {
         const candidate = data.ttsVoice.trim();
         if (VOICE_DESIGN_ID_REGEX.test(candidate)) {
           setVoiceDesignId(candidate);
         }
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
+      }
+      if (typeof data?.bankCount === 'number' && typeof data?.bankMissing === 'number') {
+        setBankHealthStats({
+          bankCount: data.bankCount,
+          bankMissing: data.bankMissing,
+          bankExpectedTotal: data.bankExpectedTotal ?? data.bankCount + data.bankMissing,
+          ttsCallsToday: data.ttsCallsToday ?? 0,
+        });
+      }
+    } catch {
+      // Ignore silent health failure
+    }
+  }, []);
+
+  useEffect(() => {
+    void verifyAdminSessionToken(adminToken);
+    void loadBankNames();
+    void loadHealthStats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -274,14 +297,15 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
       }
       setBankFiles(Array.isArray(data.files) ? data.files : []);
       void loadBankNames();
+      void loadHealthStats();
     } catch (err) {
       setBankError(err instanceof Error ? err.message : 'Erro ao listar arquivos do banco.');
     } finally {
       setIsLoadingBankList(false);
     }
-  }, [adminToken, loadBankNames]);
+  }, [adminToken, loadBankNames, loadHealthStats]);
 
-  const handleGenerateBank = async () => {
+  const handleGenerateBank = async (continueBatch = false) => {
     const token = adminToken.trim();
     if (!token) {
       setBankError('Informe o token de administrador (ADMIN_TOKEN) antes de gerar o banco.');
@@ -291,6 +315,7 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
     setBankError(null);
     setIsGeneratingBank(true);
     try {
+      const effectiveOverwrite = continueBatch ? false : overwriteBank;
       const res = await fetch('/api/admin/bank/generate', {
         method: 'POST',
         headers: {
@@ -298,8 +323,9 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
           'x-admin-token': token,
         },
         body: JSON.stringify({
-          overwrite: overwriteBank,
+          overwrite: effectiveOverwrite,
           extraNames: extraNamesInput,
+          maxPerDay: Number.isFinite(maxPerDay) && maxPerDay > 0 ? Math.floor(maxPerDay) : 90,
         }),
       });
       const data = (await res.json()) as BankGenerateSummary & {error?: string};
@@ -311,6 +337,7 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
         setBankFiles(data.files);
       }
       void loadBankNames();
+      void loadHealthStats();
     } catch (err) {
       setBankError(err instanceof Error ? err.message : 'Falha ao gerar Banco de Vozes.');
     } finally {
@@ -748,19 +775,74 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
               </div>
             </div>
 
-            <div className="space-y-2">
-              <label htmlFor="debug-extra-names" className="block text-sm font-medium text-[#E5E0D4]">
-                Nomes extras (separados por vírgula)
-              </label>
-              <input
-                id="debug-extra-names"
-                type="text"
-                value={extraNamesInput}
-                onChange={(e) => setExtraNamesInput(e.target.value)}
-                placeholder="Ex: Arthur, Maitê, Bento, Joaquim"
-                className="w-full min-h-[44px] px-4 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37]"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2 space-y-2">
+                <label htmlFor="debug-extra-names" className="block text-sm font-medium text-[#E5E0D4]">
+                  Nomes extras (separados por vírgula)
+                </label>
+                <input
+                  id="debug-extra-names"
+                  type="text"
+                  value={extraNamesInput}
+                  onChange={(e) => setExtraNamesInput(e.target.value)}
+                  placeholder="Ex: Arthur, Maitê, Bento, Joaquim"
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37]"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <label htmlFor="debug-max-per-day" className="block text-sm font-medium text-[#E5E0D4]">
+                  Teto do lote (`maxPerDay`)
+                </label>
+                <input
+                  id="debug-max-per-day"
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={maxPerDay}
+                  onChange={(e) => setMaxPerDay(Math.max(1, Number(e.target.value) || 90))}
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-[#0B0C10] border border-white/15 text-sm text-white tabular-nums focus:outline-none focus:border-[#D4AF37]"
+                />
+              </div>
             </div>
+
+            {bankHealthStats && (
+              <div className="rounded-2xl border border-white/10 bg-[#0B0C10] p-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[#F5D97E]">
+                    Progresso do Lote em Disco ({bankHealthStats.bankCount} prontos ·{' '}
+                    {bankHealthStats.bankMissing} faltando de {bankHealthStats.bankExpectedTotal})
+                  </span>
+                  <span className="text-[#A8A396] tabular-nums">
+                    TTS hoje: {bankHealthStats.ttsCallsToday}/100 ·{' '}
+                    {Math.min(
+                      100,
+                      Math.round(
+                        ((bankHealthStats.bankExpectedTotal - bankHealthStats.bankMissing) /
+                          Math.max(1, bankHealthStats.bankExpectedTotal)) *
+                          100
+                      )
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="w-full h-2.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#D4AF37] to-emerald-400 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          ((bankHealthStats.bankExpectedTotal - bankHealthStats.bankMissing) /
+                            Math.max(1, bankHealthStats.bankExpectedTotal)) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
 
             <label
               htmlFor="debug-bank-overwrite"
@@ -779,14 +861,14 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
             <div className="flex flex-col sm:flex-row gap-3">
               <button
                 type="button"
-                onClick={handleGenerateBank}
+                onClick={() => void handleGenerateBank(false)}
                 disabled={isGeneratingBank}
                 className="flex-1 min-h-[50px] px-5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#F3E5AB] text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:brightness-105 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-wait"
               >
                 {isGeneratingBank ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                    <span>Gerando banco de vozes...</span>
+                    <span>Gerando lote...</span>
                   </>
                 ) : (
                   <>
@@ -796,11 +878,26 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
                 )}
               </button>
 
+              {(Boolean(bankSummary?.retomarAmanha) ||
+                (bankHealthStats !== null &&
+                  bankHealthStats.bankMissing > 0 &&
+                  bankHealthStats.bankCount > 0)) && (
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateBank(true)}
+                  disabled={isGeneratingBank}
+                  className="sm:w-48 min-h-[50px] px-5 rounded-xl border border-emerald-400/50 bg-emerald-500/15 text-sm font-bold text-emerald-200 flex items-center justify-center gap-2 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+                >
+                  <Database className="w-4 h-4" aria-hidden="true" />
+                  <span>Continuar lote</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleLoadBankList}
                 disabled={isLoadingBankList}
-                className="sm:w-48 min-h-[50px] px-5 rounded-xl border border-white/15 bg-[#0B0C10] text-sm font-semibold text-[#E5E0D4] flex items-center justify-center gap-2 hover:bg-white/5 cursor-pointer disabled:opacity-60"
+                className="sm:w-44 min-h-[50px] px-5 rounded-xl border border-white/15 bg-[#0B0C10] text-sm font-semibold text-[#E5E0D4] flex items-center justify-center gap-2 hover:bg-white/5 cursor-pointer disabled:opacity-60"
               >
                 {isLoadingBankList ? (
                   <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -813,24 +910,38 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
           </div>
 
           {bankSummary && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/30 p-3.5">
-                <p className="text-[11px] uppercase tracking-wider text-emerald-300">Gerados</p>
-                <p className="text-xl font-bold text-white tabular-nums">{bankSummary.gerados}</p>
-              </div>
-              <div className="rounded-2xl border border-white/10 bg-[#0B0C10] p-3.5">
-                <p className="text-[11px] uppercase tracking-wider text-[#A8A396]">Já existentes</p>
-                <p className="text-xl font-bold text-white tabular-nums">{bankSummary.pulados}</p>
-              </div>
-              <div className="rounded-2xl border border-red-500/30 bg-red-950/30 p-3.5">
-                <p className="text-[11px] uppercase tracking-wider text-red-300">Falhas</p>
-                <p className="text-xl font-bold text-white tabular-nums">{bankSummary.falhas}</p>
-              </div>
-              <div className="rounded-2xl border border-[#D4AF37]/35 bg-[#D4AF37]/10 p-3.5">
-                <p className="text-[11px] uppercase tracking-wider text-[#F5D97E]">Custo estimado</p>
-                <p className="text-xl font-bold text-[#F5D97E] tabular-nums">
-                  R$ {bankSummary.custoEstimadoBRL.toFixed(3).replace('.', ',')}
-                </p>
+            <div className="space-y-3 pt-1">
+              {bankSummary.retomarAmanha && (
+                <div className="rounded-2xl border border-amber-400/40 bg-amber-950/35 px-4 py-3 text-xs text-amber-100">
+                  <strong className="text-amber-300">Teto diário atingido:</strong> {bankSummary.gerados}{' '}
+                  gerados neste lote, <strong className="text-white">{bankSummary.restantes} restantes</strong>.
+                  Retome amanhã (ou clique em <strong className="text-white">&ldquo;Continuar lote&rdquo;</strong>) para
+                  continuar exatamente de onde parou.
+                </div>
+              )}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/30 p-3.5">
+                  <p className="text-[11px] uppercase tracking-wider text-emerald-300">Gerados</p>
+                  <p className="text-xl font-bold text-white tabular-nums">{bankSummary.gerados}</p>
+                </div>
+                <div className="rounded-2xl border border-white/10 bg-[#0B0C10] p-3.5">
+                  <p className="text-[11px] uppercase tracking-wider text-[#A8A396]">Já existentes</p>
+                  <p className="text-xl font-bold text-white tabular-nums">{bankSummary.pulados}</p>
+                </div>
+                <div className="rounded-2xl border border-amber-500/30 bg-amber-950/25 p-3.5">
+                  <p className="text-[11px] uppercase tracking-wider text-amber-300">Restantes</p>
+                  <p className="text-xl font-bold text-white tabular-nums">{bankSummary.restantes}</p>
+                </div>
+                <div className="rounded-2xl border border-red-500/30 bg-red-950/30 p-3.5">
+                  <p className="text-[11px] uppercase tracking-wider text-red-300">Falhas</p>
+                  <p className="text-xl font-bold text-white tabular-nums">{bankSummary.falhas}</p>
+                </div>
+                <div className="rounded-2xl border border-[#D4AF37]/35 bg-[#D4AF37]/10 p-3.5">
+                  <p className="text-[11px] uppercase tracking-wider text-[#F5D97E]">Custo estimado</p>
+                  <p className="text-xl font-bold text-[#F5D97E] tabular-nums">
+                    R$ {bankSummary.custoEstimadoBRL.toFixed(3).replace('.', ',')}
+                  </p>
+                </div>
               </div>
             </div>
           )}

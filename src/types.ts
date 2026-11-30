@@ -9,7 +9,10 @@ export type AppScreen =
   | 'call'
   | 'ended'
   | 'audio-magic'
-  | 'my-magics';
+  | 'my-magics'
+  | 'reembolso'
+  | 'privacidade'
+  | 'suporte';
 export type SantaVideoState = 'hello' | 'listening' | 'talking' | 'goodbye';
 
 export interface PlanOption {
@@ -173,6 +176,9 @@ export interface BankGenerateSummary {
   gerados: number;
   pulados: number;
   falhas: number;
+  restantes: number;
+  retomarAmanha: boolean;
+  maxPerDay?: number;
   totalSolicitados: number;
   custoEstimadoBRL: number;
   files: AudioBankFileItem[];
@@ -235,6 +241,14 @@ export interface PixCreateResponse {
   encodedImage: string;
   expirationDate?: string;
   status?: string;
+}
+
+export interface PublicTrustConfig {
+  companyName: string;
+  cnpj: string | null;
+  supportWhatsapp: string | null;
+  supportEmail: string;
+  verifiedCallsCount: number;
 }
 
 export interface PayStatusResponse {
