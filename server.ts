@@ -13,7 +13,6 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
-const app = express();
 
 const GEMINI_TEXT_MODEL = 'gemini-2.5-flash';
 const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
@@ -3015,7 +3014,8 @@ const checkPayLinkRateLimit = createIpRateLimiter(
   'Muitas solicitações de checkout em seguida. Aguarde um minuto e tente novamente.'
 );
 
-function registerCoreRoutes() {
+export function createApp() {
+  const app = express();
   app.set('trust proxy', 1);
 
   if (process.env.VERCEL !== '1' && !digestTimerStarted) {
@@ -4773,6 +4773,105 @@ function registerCoreRoutes() {
     });
   });
 
+  app.get('/api/debug/preview-voice', async (req: Request, res: Response) => {
+    if (!requireAdminToken(req, res)) return;
+    try {
+      const requestedVoice = typeof req.query.voice === 'string' ? req.query.voice : undefined;
+      const requestedModel = typeof req.query.model === 'string' ? req.query.model : undefined;
+      const queryName =
+        typeof req.query.name === 'string' && req.query.name.trim()
+          ? req.query.name.trim().slice(0, 40)
+          : 'Vinicius';
+      const customText = typeof req.query.text === 'string' ? req.query.text.trim() : '';
+      const voiceName = resolveSantaTtsVoice(requestedVoice);
+      const ttsModel = resolveSantaTtsModel(requestedModel);
+      const previewText = prepareSantaSpeechScript(
+        customText || `Ho ho ho! Olá, ${queryName}! Aqui é o Papai Noel do Polo Norte!`,
+        120
+      );
+      const cacheKey = `preview:${voiceName}:${ttsModel}:${previewText}`;
+
+      if (audioBank.has(cacheKey)) {
+        const cached = audioBank.get(cacheKey)!;
+        res.json({
+          success: true,
+          audioBase64: cached.audioBase64,
+          audioMimeType: cached.audioMimeType,
+          voice: voiceName,
+          model: ttsModel,
+          source: 'audio-bank',
+        });
+        return;
+      }
+
+      if (!requestedVoice && !customText) {
+        const diskHit =
+          lookupDiskAudioBank(queryName) ||
+          lookupDiskFallbackFile([{filename: 'ola_generico.wav', mimeType: 'audio/wav'}]);
+        if (diskHit) {
+          res.json({
+            success: true,
+            audioBase64: diskHit.audioBase64,
+            audioMimeType: diskHit.audioMimeType,
+            voice: voiceName,
+            model: ttsModel,
+            source: 'audio-bank',
+          });
+          return;
+        }
+      }
+
+      const synth = await synthesizeSantaVoice(previewText, voiceName, ttsModel);
+      if (synth.audioBase64 && synth.audioMimeType) {
+        setLimitedCache(audioBank, cacheKey, {
+          audioBase64: synth.audioBase64,
+          audioMimeType: synth.audioMimeType,
+          text: previewText,
+        });
+        res.json({
+          success: true,
+          audioBase64: synth.audioBase64,
+          audioMimeType: synth.audioMimeType,
+          voice: synth.voiceUsed,
+          model: synth.modelUsed,
+          source: synth.voiceSource,
+        });
+        return;
+      }
+
+      const diskFallback = lookupDiskFallbackFile([
+        {filename: 'ola_generico.wav', mimeType: 'audio/wav'},
+      ]);
+      if (!requestedVoice && diskFallback) {
+        res.json({
+          success: true,
+          audioBase64: diskFallback.audioBase64,
+          audioMimeType: diskFallback.audioMimeType,
+          voice: voiceName,
+          model: ttsModel,
+          source: 'audio-bank-fallback',
+        });
+        return;
+      }
+
+      res.json({
+        success: false,
+        audioBase64: null,
+        audioMimeType: null,
+        voice: synth.voiceUsed,
+        model: synth.modelUsed,
+        error: synth.ttsError || 'Falha ao gerar prévia da voz.',
+      });
+    } catch (err) {
+      res.status(500).json({
+        success: false,
+        audioBase64: null,
+        audioMimeType: null,
+        error: extractReadableError(err),
+      });
+    }
+  });
+
   // Voice Test Debug Endpoint with Disk & Composite-Key Memory Audio Bank + Gemini TTS
   app.get('/api/debug/tts', async (req: Request, res: Response) => {
     try {
@@ -6015,80 +6114,80 @@ REGRAS OBRIGATÓRIAS:
     }
   });
 
-  app.use('/audio/bank', express.static(getAudioBankDirectory()));
-}
-
-registerCoreRoutes();
-
-if (isProd || process.env.VERCEL === '1') {
-  const distPath = path.resolve(__dirname, 'dist');
-  const publicPath = path.resolve(__dirname, 'public');
-  app.use(express.static(distPath, {index: false}));
-  app.use(express.static(publicPath, {index: false}));
-  app.get('*', (req: Request, res: Response) => {
-    const distIndex = path.join(distPath, 'index.html');
-    const rootIndex = path.resolve(__dirname, 'index.html');
-    const indexFile = fs.existsSync(distIndex) ? distIndex : rootIndex;
-    if (fs.existsSync(indexFile)) {
-      const baseUrl = resolveOfficialDomainUrl(req);
-      const reqPathname = (req.originalUrl || '/').split('?')[0].replace(/\/+$/, '') || '/';
-      const html = applyAppUrlToHtml(fs.readFileSync(indexFile, 'utf8'), baseUrl, reqPathname);
-      res.type('text/html; charset=utf-8').send(html);
-    } else {
-      res.status(404).send('Build não encontrado.');
-    }
-  });
+  return app;
 }
 
 async function startServer() {
-  if (!isProd) {
-    const {createServer: createViteServer} = await import('vite');
-    const vite = await createViteServer({
-      server: {middlewareMode: true},
-      appType: 'custom',
-    });
-    app.use(vite.middlewares);
-    app.use('*', async (req: Request, res: Response, next) => {
-      if (
-        req.method !== 'GET' ||
-        req.originalUrl.startsWith('/api/') ||
-        !req.headers.accept?.includes('text/html')
-      ) {
-        next();
-        return;
-      }
-      try {
-        const indexPath = path.resolve(__dirname, 'index.html');
-        const template = fs.readFileSync(indexPath, 'utf-8');
-        const transformed = await vite.transformIndexHtml(req.originalUrl, template);
-        const baseUrl = resolveOfficialDomainUrl(req);
-        const reqPathname = (req.originalUrl || '/').split('?')[0].replace(/\/+$/, '') || '/';
-        res
-          .status(200)
-          .set({'Content-Type': 'text/html; charset=utf-8'})
-          .end(applyAppUrlToHtml(transformed, baseUrl, reqPathname));
-      } catch (err) {
-        next(err);
-      }
+  const app = createApp();
+
+  if (!process.env.VERCEL) {
+    app.use('/audio/bank', express.static(getAudioBankDirectory()));
+
+    if (isProd) {
+      const distPath = path.resolve(__dirname, 'dist');
+      const publicPath = path.resolve(__dirname, 'public');
+      app.use(express.static(distPath, {index: false}));
+      app.use(express.static(publicPath, {index: false}));
+      app.get('*', (req: Request, res: Response) => {
+        const distIndex = path.join(distPath, 'index.html');
+        const rootIndex = path.resolve(__dirname, 'index.html');
+        const indexFile = fs.existsSync(distIndex) ? distIndex : rootIndex;
+        if (fs.existsSync(indexFile)) {
+          const baseUrl = resolveOfficialDomainUrl(req);
+          const reqPathname = (req.originalUrl || '/').split('?')[0].replace(/\/+$/, '') || '/';
+          const html = applyAppUrlToHtml(fs.readFileSync(indexFile, 'utf8'), baseUrl, reqPathname);
+          res.type('text/html; charset=utf-8').send(html);
+        } else {
+          res.status(404).send('Build não encontrado.');
+        }
+      });
+    } else {
+      const {createServer: createViteServer} = await import('vite');
+      const vite = await createViteServer({
+        server: {middlewareMode: true},
+        appType: 'custom',
+      });
+      app.use(vite.middlewares);
+      app.use('*', async (req: Request, res: Response, next) => {
+        if (
+          req.method !== 'GET' ||
+          req.originalUrl.startsWith('/api/') ||
+          !req.headers.accept?.includes('text/html')
+        ) {
+          next();
+          return;
+        }
+        try {
+          const indexPath = path.resolve(__dirname, 'index.html');
+          const template = fs.readFileSync(indexPath, 'utf-8');
+          const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+          const baseUrl = resolveOfficialDomainUrl(req);
+          const reqPathname = (req.originalUrl || '/').split('?')[0].replace(/\/+$/, '') || '/';
+          res
+            .status(200)
+            .set({'Content-Type': 'text/html; charset=utf-8'})
+            .end(applyAppUrlToHtml(transformed, baseUrl, reqPathname));
+        } catch (err) {
+          next(err);
+        }
+      });
+    }
+
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Chamada Mágica do Papai Noel running on http://0.0.0.0:${PORT}`);
+
+      // Lightweight self keep-alive ping every 4 minutes to avoid cold-start sleep
+      const keepAliveTimer = setInterval(() => {
+        fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => undefined);
+      }, 4 * 60 * 1000);
+      keepAliveTimer.unref();
     });
   }
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Chamada Mágica do Papai Noel running on http://0.0.0.0:${PORT}`);
-
-    // Lightweight self keep-alive ping every 4 minutes to avoid cold-start sleep
-    const keepAliveTimer = setInterval(() => {
-      fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => undefined);
-    }, 4 * 60 * 1000);
-    keepAliveTimer.unref();
-  });
 }
 
-if (process.env.VERCEL !== '1') {
+if (!process.env.VERCEL) {
   startServer().catch((err) => {
     console.error('Failed to start server:', err);
     process.exit(1);
   });
 }
-
-export default app;

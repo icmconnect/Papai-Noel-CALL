@@ -10,6 +10,7 @@
     { "source": "/admin", "destination": "/api/index" },
     { "source": "/debug-call", "destination": "/api/index" },
     { "source": "/debug-tts", "destination": "/api/index" },
+    { "source": "/((?!api/).*)", "destination": "/index.html" },
     { "source": "/(.*)", "destination": "/api/index" }
   ],
   "functions": { "api/index.ts": { "maxDuration": 60, "memory": 1024 } }

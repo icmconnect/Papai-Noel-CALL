@@ -1,2 +1,2 @@
-import app from '../server';
-export default app;
+import { createApp } from "../server";
+export default createApp();
