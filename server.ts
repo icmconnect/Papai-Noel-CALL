@@ -13,6 +13,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+const app = express();
 
 const GEMINI_TEXT_MODEL = 'gemini-2.5-flash';
 const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
@@ -3013,8 +3014,6 @@ const checkPayLinkRateLimit = createIpRateLimiter(
   12,
   'Muitas solicitações de checkout em seguida. Aguarde um minuto e tente novamente.'
 );
-
-const app = express();
 
 function registerCoreRoutes() {
   app.set('trust proxy', 1);
