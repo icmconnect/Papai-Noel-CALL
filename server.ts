@@ -4331,40 +4331,56 @@ function registerCoreRoutes() {
 
         if (didSynthesizeBefore) {
           try {
-            await abortableSleep(300, routeAbortController.signal);
+            await abortableSleep(6500, routeAbortController.signal);
           } catch {
             break;
           }
         }
         didSynthesizeBefore = true;
 
-        const synth = await synthesizeSantaVoice(
-          clip.text,
-          undefined,
-          DEFAULT_GEMINI_TTS_MODEL,
-          routeAbortController.signal
-        );
+        let synth: {audioBase64: string | null; audioMimeType?: string | null; ttsError?: string | null} = {audioBase64: null};
+        let attempt = 0;
+        const maxAttempts = 3;
+        const backoffDelays = [30000, 60000, 120000];
+        let lastErrorMsg = '';
+
+        while (attempt < maxAttempts) {
+          if (routeAbortController.signal.aborted) break;
+          synth = await synthesizeSantaVoice(
+            clip.text,
+            undefined,
+            DEFAULT_GEMINI_TTS_MODEL,
+            routeAbortController.signal
+          );
+          if (synth.audioBase64) {
+            lastErrorMsg = '';
+            break;
+          }
+          const errMsg = synth.ttsError || 'Falha na síntese TTS.';
+          lastErrorMsg = errMsg;
+          const isQuota429 = /429|RESOURCE_EXHAUSTED|limite|cota/i.test(errMsg);
+          if (isQuota429 && attempt < maxAttempts - 1) {
+            const delayMs = backoffDelays[attempt] || 120000;
+            attempt++;
+            try {
+              await abortableSleep(delayMs, routeAbortController.signal);
+            } catch {
+              break;
+            }
+          } else {
+            break;
+          }
+        }
 
         if (routeAbortController.signal.aborted) {
           break;
         }
 
         if (!synth.audioBase64) {
-          const errMsg = synth.ttsError || 'Falha na síntese TTS.';
-          const isQuota429 = /429|RESOURCE_EXHAUSTED|limite|cota/i.test(errMsg);
-          if (isQuota429) {
-            hitDailyLimit = true;
-            failures.push({
-              filename: safeFilename,
-              reason: errMsg,
-            });
-            falhas += 1;
-            break;
-          }
           falhas += 1;
           failures.push({
             filename: safeFilename,
-            reason: errMsg,
+            reason: lastErrorMsg || 'Falha na síntese TTS.',
           });
           continue;
         }
@@ -4398,12 +4414,14 @@ function registerCoreRoutes() {
       }
 
       const retomarAmanha = hitDailyLimit && restantes > 0;
+      const proximaJanela = retomarAmanha ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() : null;
       const files = listAudioBankFiles();
       res.json({
         gerados,
         pulados,
         falhas,
         restantes,
+        proximaJanela,
         retomarAmanha,
         maxPerDay,
         totalSolicitados: allClips.length,
