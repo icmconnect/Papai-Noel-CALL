@@ -1224,6 +1224,17 @@ export default function App() {
     [resetCustomAudioState]
   );
 
+  // Atalho para abrir o criador do Noel Zueira direto (ex.: CTA do Amigo Secreto: /?criar=zueira).
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('criar') !== 'zueira') return;
+    params.delete('criar');
+    const query = params.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
+    handleOpenCustomAudioCreator('zueira');
+  }, [handleOpenCustomAudioCreator]);
+
   const handleCustomAudioBackHome = useCallback(() => {
     stopCurrentSantaVoice();
     customAudioRequestIdRef.current += 1;

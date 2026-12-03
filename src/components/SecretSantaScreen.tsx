@@ -178,7 +178,7 @@ export const SecretSantaScreen: React.FC = () => {
         do Papai Noel, com a zoação que você quiser, para mandar no WhatsApp.
       </p>
       <a
-        href="/"
+        href="/?criar=zueira"
         className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-fuchsia-400 px-4 text-xs sm:text-sm font-bold text-[#0B0C10] hover:bg-fuchsia-300 transition-colors"
       >
         <Send className="w-4 h-4" aria-hidden="true" />

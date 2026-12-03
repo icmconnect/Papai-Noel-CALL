@@ -5,25 +5,134 @@ const SITE_URL = 'https://noelchama.com.br';
 const CARD_SIZE = 1080;
 const FOOTER_TEXT = 'Crie grátis em noelchama.com.br';
 const DEFAULT_MESSAGE = 'Feliz Natal! Que o Papai Noel traga muita paz e alegria para você.';
+const SEAL_TEXT = 'Portal Mágico do Polo Norte';
 
-type CardStyleId = 'arvore' | 'estrela' | 'neve' | 'sino' | 'presente' | 'noel';
+// Medidas do convite editorial (canvas de 1080 px).
+const FRAME_OUTER = 40;
+const FRAME_INNER = 60;
+const HEADLINE_TOP = 230;
+const HEADLINE_BOTTOM = 720;
+const HEADLINE_MAX_WIDTH = 820;
+const DIVIDER_Y = 770;
+const SIGNATURE_Y = 850;
+const FOOTER_Y = 990;
 
-interface CardStyleOption {
+type CardStyleId = 'veludo' | 'esmeralda' | 'noite' | 'polo' | 'neve' | 'classico';
+
+interface CardTheme {
   id: CardStyleId;
   label: string;
   emoji: string;
+  bgFrom: string;
+  bgTo: string;
+  glow: string;
+  vignette: number;
+  frame: string;
+  headline: string;
+  accent: string;
+  particleRgb: string;
+  headlineShadow: string | null;
+  footer: string;
 }
 
-const CARD_STYLES: CardStyleOption[] = [
-  {id: 'arvore', label: 'Árvore', emoji: '🎄'},
-  {id: 'estrela', label: 'Estrela de Belém', emoji: '⭐'},
-  {id: 'neve', label: 'Boneco de Neve', emoji: '⛄'},
-  {id: 'sino', label: 'Sino Dourado', emoji: '🔔'},
-  {id: 'presente', label: 'Presente', emoji: '🎁'},
-  {id: 'noel', label: 'Papai Noel', emoji: '🎅'},
+const CARD_THEMES: CardTheme[] = [
+  {
+    id: 'veludo',
+    label: 'Vermelho Veludo',
+    emoji: '❤️',
+    bgFrom: '#7A0C18',
+    bgTo: '#2A0306',
+    glow: 'rgba(214, 48, 64, 0.42)',
+    vignette: 0.45,
+    frame: '#D4AF37',
+    headline: '#FBF3E4',
+    accent: '#F5D97E',
+    particleRgb: '255, 226, 160',
+    headlineShadow: 'rgba(0, 0, 0, 0.55)',
+    footer: 'rgba(251, 243, 228, 0.7)',
+  },
+  {
+    id: 'esmeralda',
+    label: 'Verde Esmeralda',
+    emoji: '💚',
+    bgFrom: '#11644B',
+    bgTo: '#04221A',
+    glow: 'rgba(70, 190, 140, 0.34)',
+    vignette: 0.45,
+    frame: '#D4AF37',
+    headline: '#F4FBF6',
+    accent: '#F5D97E',
+    particleRgb: '220, 255, 235',
+    headlineShadow: 'rgba(0, 0, 0, 0.5)',
+    footer: 'rgba(244, 251, 246, 0.7)',
+  },
+  {
+    id: 'noite',
+    label: 'Noite Dourada',
+    emoji: '🌙',
+    bgFrom: '#2B2212',
+    bgTo: '#030303',
+    glow: 'rgba(212, 175, 55, 0.3)',
+    vignette: 0.55,
+    frame: '#D4AF37',
+    headline: '#F5D97E',
+    accent: '#E9C964',
+    particleRgb: '255, 220, 130',
+    headlineShadow: 'rgba(212, 175, 55, 0.35)',
+    footer: 'rgba(245, 217, 126, 0.7)',
+  },
+  {
+    id: 'polo',
+    label: 'Azul Polo Norte',
+    emoji: '❄️',
+    bgFrom: '#1B4A85',
+    bgTo: '#06142B',
+    glow: 'rgba(120, 180, 255, 0.35)',
+    vignette: 0.45,
+    frame: '#E1C064',
+    headline: '#F3F8FF',
+    accent: '#F5D97E',
+    particleRgb: '200, 225, 255',
+    headlineShadow: 'rgba(0, 0, 0, 0.5)',
+    footer: 'rgba(243, 248, 255, 0.7)',
+  },
+  {
+    id: 'neve',
+    label: 'Neve Dourada',
+    emoji: '✨',
+    bgFrom: '#FBF6EA',
+    bgTo: '#E6D6A8',
+    glow: 'rgba(255, 255, 255, 0.7)',
+    vignette: 0,
+    frame: '#B8860B',
+    headline: '#2B1D08',
+    accent: '#8A6410',
+    particleRgb: '184, 134, 11',
+    headlineShadow: null,
+    footer: 'rgba(43, 29, 8, 0.7)',
+  },
+  {
+    id: 'classico',
+    label: 'Clássico Natal',
+    emoji: '🎄',
+    bgFrom: '#7F1D1D',
+    bgTo: '#14532D',
+    glow: 'rgba(245, 217, 126, 0.22)',
+    vignette: 0.4,
+    frame: '#D4AF37',
+    headline: '#FFF8EC',
+    accent: '#F5D97E',
+    particleRgb: '255, 240, 200',
+    headlineShadow: 'rgba(0, 0, 0, 0.5)',
+    footer: 'rgba(255, 248, 236, 0.7)',
+  },
 ];
 
-// Gerador pseudoaleatório determinístico: a neve/enfeites ficam iguais a cada redesenho.
+function getTheme(id: CardStyleId): CardTheme {
+  return CARD_THEMES.find((theme) => theme.id === id) ?? CARD_THEMES[0];
+}
+
+// Gerador pseudoaleatório determinístico: partículas e brilhos ficam iguais a cada redesenho.
 function createRandom(seed: number): () => number {
   let t = seed;
   return () => {
@@ -34,283 +143,166 @@ function createRandom(seed: number): () => number {
   };
 }
 
-function drawVerticalGradient(ctx: CanvasRenderingContext2D, from: string, to: string): void {
-  const gradient = ctx.createLinearGradient(0, 0, 0, CARD_SIZE);
-  gradient.addColorStop(0, from);
-  gradient.addColorStop(1, to);
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, CARD_SIZE, CARD_SIZE);
+function headlineFont(size: number): string {
+  return `italic ${size}px Georgia, "Times New Roman", serif`;
 }
 
-function drawSnow(ctx: CanvasRenderingContext2D, seed: number, count: number): void {
+function drawBackground(ctx: CanvasRenderingContext2D, theme: CardTheme): void {
+  const base = ctx.createLinearGradient(0, 0, CARD_SIZE, CARD_SIZE);
+  base.addColorStop(0, theme.bgFrom);
+  base.addColorStop(1, theme.bgTo);
+  ctx.fillStyle = base;
+  ctx.fillRect(0, 0, CARD_SIZE, CARD_SIZE);
+
+  const glow = ctx.createRadialGradient(CARD_SIZE / 2, 420, 40, CARD_SIZE / 2, 420, 720);
+  glow.addColorStop(0, theme.glow);
+  glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, CARD_SIZE, CARD_SIZE);
+
+  if (theme.vignette > 0) {
+    const vignette = ctx.createRadialGradient(
+      CARD_SIZE / 2,
+      CARD_SIZE / 2,
+      CARD_SIZE * 0.35,
+      CARD_SIZE / 2,
+      CARD_SIZE / 2,
+      CARD_SIZE * 0.75
+    );
+    vignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vignette.addColorStop(1, `rgba(0, 0, 0, ${theme.vignette})`);
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, CARD_SIZE, CARD_SIZE);
+  }
+}
+
+// Partículas suaves de brilho/neve: pontos com halo difuso.
+function drawParticles(
+  ctx: CanvasRenderingContext2D,
+  theme: CardTheme,
+  seed: number,
+  count: number
+): void {
   const random = createRandom(seed);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
   for (let i = 0; i < count; i++) {
     const x = random() * CARD_SIZE;
     const y = random() * CARD_SIZE;
-    const radius = 2 + random() * 5;
+    const radius = 1 + random() * 3;
+    const alpha = 0.3 + random() * 0.6;
+    const halo = ctx.createRadialGradient(x, y, 0, x, y, radius * 5);
+    halo.addColorStop(0, `rgba(${theme.particleRgb}, ${alpha})`);
+    halo.addColorStop(1, `rgba(${theme.particleRgb}, 0)`);
+    ctx.fillStyle = halo;
     ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.arc(x, y, radius * 5, 0, Math.PI * 2);
     ctx.fill();
   }
 }
 
-function starPath(
+// Brilhos em estrela de 4 pontas, posicionados fora da área do texto.
+function drawSparkles(
   ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  outer: number,
-  inner: number
+  theme: CardTheme,
+  seed: number,
+  count: number
 ): void {
-  const points = 5;
-  ctx.beginPath();
-  for (let i = 0; i < points * 2; i++) {
-    const radius = i % 2 === 0 ? outer : inner;
-    const angle = -Math.PI / 2 + (i * Math.PI) / points;
-    const x = cx + Math.cos(angle) * radius;
-    const y = cy + Math.sin(angle) * radius;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
-}
-
-function drawArvore(ctx: CanvasRenderingContext2D): void {
-  drawVerticalGradient(ctx, '#0f3d2e', '#061a13');
-  drawSnow(ctx, 11, 120);
-
-  const tiers: Array<{top: number; bottom: number; halfWidth: number}> = [
-    {top: 300, bottom: 660, halfWidth: 190},
-    {top: 420, bottom: 800, halfWidth: 260},
-    {top: 560, bottom: 960, halfWidth: 330},
-  ];
-  ctx.fillStyle = '#1f7a4d';
-  for (const tier of tiers) {
+  const random = createRandom(seed);
+  let placed = 0;
+  ctx.fillStyle = theme.accent;
+  for (let attempt = 0; attempt < 400 && placed < count; attempt++) {
+    const x = 90 + random() * (CARD_SIZE - 180);
+    const y = 90 + random() * (CARD_SIZE - 180);
+    const size = 6 + random() * 9;
+    const insideText = x > 160 && x < CARD_SIZE - 160 && y > 180 && y < 920;
+    if (insideText) continue;
+    ctx.globalAlpha = 0.55 + random() * 0.45;
     ctx.beginPath();
-    ctx.moveTo(CARD_SIZE / 2, tier.top);
-    ctx.lineTo(CARD_SIZE / 2 + tier.halfWidth, tier.bottom);
-    ctx.lineTo(CARD_SIZE / 2 - tier.halfWidth, tier.bottom);
+    ctx.moveTo(x, y - size);
+    ctx.quadraticCurveTo(x, y, x + size, y);
+    ctx.quadraticCurveTo(x, y, x, y + size);
+    ctx.quadraticCurveTo(x, y, x - size, y);
+    ctx.quadraticCurveTo(x, y, x, y - size);
     ctx.closePath();
     ctx.fill();
-  }
-
-  ctx.fillStyle = '#6b4423';
-  ctx.fillRect(CARD_SIZE / 2 - 35, 950, 70, 90);
-
-  const random = createRandom(42);
-  const ornamentColors = ['#D4AF37', '#E53935', '#F7F4EC', '#42A5F5'];
-  for (let i = 0; i < 26; i++) {
-    const y = 340 + random() * 580;
-    const spread = ((y - 300) / 660) * 300;
-    const x = CARD_SIZE / 2 + (random() * 2 - 1) * spread * 0.8;
-    ctx.fillStyle = ornamentColors[i % ornamentColors.length];
-    ctx.beginPath();
-    ctx.arc(x, y, 11 + random() * 6, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.fillStyle = '#F5D97E';
-  ctx.shadowColor = 'rgba(245, 217, 126, 0.9)';
-  ctx.shadowBlur = 40;
-  starPath(ctx, CARD_SIZE / 2, 250, 75, 32);
-  ctx.fill();
-  ctx.shadowBlur = 0;
-}
-
-function drawEstrela(ctx: CanvasRenderingContext2D): void {
-  drawVerticalGradient(ctx, '#0b1640', '#050a1f');
-  const random = createRandom(7);
-  ctx.fillStyle = '#FFFFFF';
-  for (let i = 0; i < 160; i++) {
-    ctx.globalAlpha = 0.3 + random() * 0.7;
-    ctx.beginPath();
-    ctx.arc(random() * CARD_SIZE, random() * 700, 1 + random() * 2.5, 0, Math.PI * 2);
-    ctx.fill();
+    placed++;
   }
   ctx.globalAlpha = 1;
-
-  const glow = ctx.createRadialGradient(CARD_SIZE / 2, 440, 40, CARD_SIZE / 2, 440, 380);
-  glow.addColorStop(0, 'rgba(245, 217, 126, 0.55)');
-  glow.addColorStop(1, 'rgba(245, 217, 126, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, CARD_SIZE, 820);
-
-  ctx.fillStyle = '#F5D97E';
-  starPath(ctx, CARD_SIZE / 2, 440, 230, 95);
-  ctx.fill();
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.beginPath();
-  ctx.ellipse(CARD_SIZE / 2, 1000, 900, 180, 0, 0, Math.PI * 2);
-  ctx.fill();
 }
 
-function drawNeve(ctx: CanvasRenderingContext2D): void {
-  drawVerticalGradient(ctx, '#bfe3f5', '#e8f6fc');
-  drawSnow(ctx, 23, 140);
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.strokeStyle = '#cfe6f2';
-  ctx.lineWidth = 4;
-  const bodies: Array<[number, number, number]> = [
-    [540, 760, 170],
-    [540, 540, 125],
-    [540, 370, 85],
-  ];
-  for (const [x, y, r] of bodies) {
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  ctx.fillStyle = '#1b1b1b';
-  ctx.fillRect(480, 200, 120, 110);
-  ctx.fillRect(440, 290, 200, 28);
-
-  ctx.fillStyle = '#d32f2f';
-  ctx.fillRect(430, 500, 220, 34);
-
-  ctx.fillStyle = '#222222';
-  for (const y of [470, 540, 610]) {
-    ctx.beginPath();
-    ctx.arc(540, y, 12, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  for (const x of [512, 568]) {
-    ctx.beginPath();
-    ctx.arc(x, 350, 10, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.fillStyle = '#FF8F00';
+function drawDiamond(ctx: CanvasRenderingContext2D, x: number, y: number, size: number): void {
   ctx.beginPath();
-  ctx.moveTo(540, 372);
-  ctx.lineTo(610, 392);
-  ctx.lineTo(540, 400);
+  ctx.moveTo(x, y - size);
+  ctx.lineTo(x + size, y);
+  ctx.lineTo(x, y + size);
+  ctx.lineTo(x - size, y);
   ctx.closePath();
   ctx.fill();
 }
 
-function drawSino(ctx: CanvasRenderingContext2D): void {
-  drawVerticalGradient(ctx, '#8b0000', '#c62828');
-  drawSnow(ctx, 31, 90);
+// Moldura dupla dourada: linha externa grossa e interna fina, com losangos nos meios das bordas.
+function drawFrame(ctx: CanvasRenderingContext2D, theme: CardTheme): void {
+  ctx.strokeStyle = theme.frame;
+  ctx.lineWidth = 5;
+  ctx.strokeRect(FRAME_OUTER, FRAME_OUTER, CARD_SIZE - FRAME_OUTER * 2, CARD_SIZE - FRAME_OUTER * 2);
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(FRAME_INNER, FRAME_INNER, CARD_SIZE - FRAME_INNER * 2, CARD_SIZE - FRAME_INNER * 2);
 
-  const gold = ctx.createLinearGradient(0, 300, 0, 800);
-  gold.addColorStop(0, '#F3E5AB');
+  ctx.fillStyle = theme.frame;
+  const mid = CARD_SIZE / 2;
+  const far = CARD_SIZE - FRAME_OUTER;
+  drawDiamond(ctx, mid, FRAME_OUTER, 10);
+  drawDiamond(ctx, mid, far, 10);
+  drawDiamond(ctx, FRAME_OUTER, mid, 10);
+  drawDiamond(ctx, far, mid, 10);
+  for (const [x, y] of [
+    [FRAME_OUTER, FRAME_OUTER],
+    [far, FRAME_OUTER],
+    [FRAME_OUTER, far],
+    [far, far],
+  ]) {
+    ctx.beginPath();
+    ctx.arc(x, y, 6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// Selo em fita dourada com o nome do portal.
+function drawSeal(ctx: CanvasRenderingContext2D, theme: CardTheme): void {
+  const width = 620;
+  const height = 70;
+  const x = (CARD_SIZE - width) / 2;
+  const y = 96;
+  const gold = ctx.createLinearGradient(x, 0, x + width, 0);
+  gold.addColorStop(0, '#B8860B');
+  gold.addColorStop(0.5, '#F5D97E');
   gold.addColorStop(1, '#B8860B');
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+  ctx.shadowBlur = 18;
+  ctx.shadowOffsetY = 4;
   ctx.fillStyle = gold;
-
   ctx.beginPath();
-  ctx.moveTo(300, 720);
-  ctx.bezierCurveTo(300, 520, 380, 330, 540, 330);
-  ctx.bezierCurveTo(700, 330, 780, 520, 780, 720);
-  ctx.lineTo(830, 770);
-  ctx.lineTo(250, 770);
-  ctx.closePath();
+  ctx.roundRect(x, y, width, height, height / 2);
   ctx.fill();
+  ctx.restore();
 
+  ctx.strokeStyle = 'rgba(42, 26, 5, 0.55)';
+  ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(540, 300, 28, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.roundRect(x + 6, y + 6, width - 12, height - 12, (height - 12) / 2);
+  ctx.stroke();
 
-  ctx.beginPath();
-  ctx.arc(540, 820, 40, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.fillStyle = '#2A1A05';
+  ctx.font = 'bold 30px Georgia, "Times New Roman", serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(SEAL_TEXT, CARD_SIZE / 2, y + height / 2 + 1);
 
-  ctx.fillStyle = '#FFFFFF';
-  ctx.globalAlpha = 0.9;
-  starPath(ctx, 180, 200, 40, 16);
-  ctx.fill();
-  starPath(ctx, 900, 260, 30, 12);
-  ctx.fill();
-  ctx.globalAlpha = 1;
+  ctx.fillStyle = theme.frame;
+  drawDiamond(ctx, x - 30, y + height / 2, 7);
+  drawDiamond(ctx, x + width + 30, y + height / 2, 7);
 }
-
-function drawPresente(ctx: CanvasRenderingContext2D): void {
-  drawVerticalGradient(ctx, '#0f5132', '#0a3622');
-  drawSnow(ctx, 47, 110);
-
-  ctx.fillStyle = '#c62828';
-  ctx.fillRect(270, 450, 540, 420);
-  ctx.fillStyle = '#e53935';
-  ctx.fillRect(240, 380, 600, 110);
-
-  ctx.fillStyle = '#D4AF37';
-  ctx.fillRect(510, 380, 60, 490);
-  ctx.fillRect(240, 425, 600, 36);
-
-  ctx.beginPath();
-  ctx.ellipse(470, 350, 75, 42, -0.4, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.ellipse(610, 350, 75, 42, 0.4, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(540, 365, 28, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawNoel(ctx: CanvasRenderingContext2D): void {
-  drawVerticalGradient(ctx, '#1e2a4a', '#0b1020');
-  drawSnow(ctx, 59, 100);
-
-  ctx.fillStyle = '#c62828';
-  ctx.beginPath();
-  ctx.moveTo(330, 470);
-  ctx.lineTo(750, 470);
-  ctx.lineTo(610, 170);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.beginPath();
-  ctx.arc(610, 165, 45, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = '#f5d0b0';
-  ctx.beginPath();
-  ctx.arc(540, 600, 220, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.beginPath();
-  ctx.ellipse(540, 720, 170, 130, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillRect(300, 440, 480, 80);
-  ctx.beginPath();
-  ctx.arc(330, 480, 40, 0, Math.PI * 2);
-  ctx.arc(750, 480, 40, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = '#222222';
-  for (const x of [480, 600]) {
-    ctx.beginPath();
-    ctx.arc(x, 580, 22, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.fillStyle = 'rgba(240, 128, 128, 0.7)';
-  for (const x of [430, 650]) {
-    ctx.beginPath();
-    ctx.ellipse(x, 630, 28, 18, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.fillStyle = '#e57373';
-  ctx.beginPath();
-  ctx.arc(540, 640, 30, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-const STYLE_DRAWERS: Record<CardStyleId, (ctx: CanvasRenderingContext2D) => void> = {
-  arvore: drawArvore,
-  estrela: drawEstrela,
-  neve: drawNeve,
-  sino: drawSino,
-  presente: drawPresente,
-  noel: drawNoel,
-};
 
 function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
   const words = text.split(/\s+/).filter(Boolean);
@@ -329,49 +321,74 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number)
   return lines;
 }
 
-const TEXT_PANEL_TOP = 790;
-const TEXT_PANEL_HEIGHT = 200;
-const TEXT_MAX_WIDTH = 860;
-
-function drawMessageAndFooter(
-  ctx: CanvasRenderingContext2D,
-  message: string,
-  signature: string
-): void {
-  ctx.fillStyle = 'rgba(5, 8, 20, 0.6)';
-  ctx.beginPath();
-  ctx.roundRect(90, TEXT_PANEL_TOP, CARD_SIZE - 180, TEXT_PANEL_HEIGHT, 32);
-  ctx.fill();
-
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#FFFFFF';
-
-  const maxTextHeight = TEXT_PANEL_HEIGHT - 60;
-  let fontSize = 92;
+// Frase em destaque: usa o maior tamanho que cabe na área central.
+function drawHeadline(ctx: CanvasRenderingContext2D, theme: CardTheme, message: string): void {
+  const available = HEADLINE_BOTTOM - HEADLINE_TOP;
+  let fontSize = 40;
   let lines: string[] = [];
-  for (; fontSize >= 36; fontSize -= 4) {
-    ctx.font = `bold ${fontSize}px Georgia, "Times New Roman", serif`;
-    lines = wrapText(ctx, message, TEXT_MAX_WIDTH);
-    if (lines.length * fontSize * 1.2 <= maxTextHeight) break;
+  for (let size = 96; size >= 40; size -= 4) {
+    ctx.font = headlineFont(size);
+    lines = wrapText(ctx, message, HEADLINE_MAX_WIDTH);
+    fontSize = size;
+    if (lines.length * size * 1.25 <= available) break;
   }
 
-  const lineHeight = fontSize * 1.2;
+  ctx.font = headlineFont(fontSize);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = theme.headline;
+  const lineHeight = fontSize * 1.25;
   const blockHeight = lines.length * lineHeight;
-  const startY = TEXT_PANEL_TOP + (TEXT_PANEL_HEIGHT - blockHeight) / 2 + lineHeight / 2;
+  const startY = HEADLINE_TOP + (available - blockHeight) / 2 + lineHeight / 2;
+
+  ctx.save();
+  if (theme.headlineShadow) {
+    ctx.shadowColor = theme.headlineShadow;
+    ctx.shadowBlur = 22;
+    ctx.shadowOffsetY = 2;
+  }
   lines.forEach((line, index) => {
     ctx.fillText(line, CARD_SIZE / 2, startY + index * lineHeight);
   });
+  ctx.restore();
+}
 
-  if (signature.trim()) {
-    ctx.font = 'italic 44px Georgia, "Times New Roman", serif';
-    ctx.fillStyle = '#F5D97E';
-    ctx.fillText(`— ${signature.trim()}`, CARD_SIZE / 2, 1020);
+function drawDivider(ctx: CanvasRenderingContext2D, theme: CardTheme): void {
+  const mid = CARD_SIZE / 2;
+  ctx.strokeStyle = theme.frame;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(mid - 170, DIVIDER_Y);
+  ctx.lineTo(mid - 18, DIVIDER_Y);
+  ctx.moveTo(mid + 18, DIVIDER_Y);
+  ctx.lineTo(mid + 170, DIVIDER_Y);
+  ctx.stroke();
+  ctx.fillStyle = theme.frame;
+  drawDiamond(ctx, mid, DIVIDER_Y, 9);
+}
+
+function drawSignature(ctx: CanvasRenderingContext2D, theme: CardTheme, signature: string): void {
+  const text = signature.trim();
+  if (!text) return;
+  const label = `— ${text}`;
+  let size = 50;
+  ctx.font = headlineFont(size);
+  while (size > 28 && ctx.measureText(label).width > HEADLINE_MAX_WIDTH) {
+    size -= 2;
+    ctx.font = headlineFont(size);
   }
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = theme.accent;
+  ctx.fillText(label, CARD_SIZE / 2, SIGNATURE_Y);
+}
 
-  ctx.font = '26px Arial, Helvetica, sans-serif';
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
-  ctx.fillText(FOOTER_TEXT, CARD_SIZE / 2, 1060);
+function drawFooter(ctx: CanvasRenderingContext2D, theme: CardTheme): void {
+  ctx.font = '24px Arial, Helvetica, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = theme.footer;
+  ctx.fillText(FOOTER_TEXT, CARD_SIZE / 2, FOOTER_Y);
 }
 
 function renderCard(
@@ -380,13 +397,22 @@ function renderCard(
   message: string,
   signature: string
 ): void {
+  const theme = getTheme(styleId);
   ctx.clearRect(0, 0, CARD_SIZE, CARD_SIZE);
-  STYLE_DRAWERS[styleId](ctx);
-  drawMessageAndFooter(ctx, message, signature);
+  drawBackground(ctx, theme);
+  drawParticles(ctx, theme, 101, 120);
+  drawSparkles(ctx, theme, 202, 14);
+  drawFrame(ctx, theme);
+  drawSeal(ctx, theme);
+  drawHeadline(ctx, theme, message);
+  drawDivider(ctx, theme);
+  drawSignature(ctx, theme, signature);
+  drawFooter(ctx, theme);
 }
 
+
 export const ChristmasCardsScreen: React.FC = () => {
-  const [styleId, setStyleId] = useState<CardStyleId>('arvore');
+  const [styleId, setStyleId] = useState<CardStyleId>('veludo');
   const [message, setMessage] = useState<string>(DEFAULT_MESSAGE);
   const [signature, setSignature] = useState<string>('');
   const [status, setStatus] = useState<string | null>(null);
@@ -498,7 +524,7 @@ export const ChristmasCardsScreen: React.FC = () => {
             <fieldset className="space-y-2">
               <legend className="text-xs font-semibold text-[#D4AF37] mb-2">Arte do cartão</legend>
               <div className="grid grid-cols-2 gap-2">
-                {CARD_STYLES.map((option) => {
+                {CARD_THEMES.map((option) => {
                   const active = option.id === styleId;
                   return (
                     <button
