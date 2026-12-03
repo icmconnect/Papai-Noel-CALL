@@ -1,4 +1,19 @@
+# robots.txt — Noel Chama (https://noelchama.com.br)
+# Rastreamento liberado para buscadores tradicionais e crawlers de busca com IA (GEO).
+
 User-agent: *
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+User-agent: Googlebot-Image
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: OAI-SearchBot
 Allow: /
 
 User-agent: GPTBot
@@ -16,4 +31,8 @@ Allow: /
 User-agent: ClaudeBot
 Allow: /
 
+User-agent: Applebot
+Allow: /
+
 Sitemap: https://noelchama.com.br/sitemap.xml
+Host: https://noelchama.com.br

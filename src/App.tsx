@@ -11,6 +11,7 @@ import {
   Home,
   Loader2,
   Lock,
+  PhoneCall,
   RotateCcw,
   Share2,
   Smartphone,
@@ -30,7 +31,7 @@ import {TrustFooter, TrustPageId, TrustPageScreen} from './components/TrustPages
 import {VideoCallScreen} from './components/VideoCallScreen';
 import {
   AppScreen,
-  AsaasPlanLinks,
+  MercadoPagoPlanLinks,
   CallConfig,
   DebugStatusResponse,
   FarewellType,
@@ -55,7 +56,7 @@ const DEFAULT_CONFIG: CallConfig = {
   parentEmail: '',
 };
 
-const DEFAULT_ASAAS_LINKS: AsaasPlanLinks = {
+const DEFAULT_MERCADOPAGO_LINKS: MercadoPagoPlanLinks = {
   '15s': null,
   '30s': null,
   '60s': null,
@@ -85,9 +86,9 @@ const TRUST_PAGE_SEO: Record<
   {title: string; description: string; path: string}
 > = {
   home: {
-    title: 'Ligação de Vídeo do Papai Noel Personalizada | Polo Norte',
+    title: 'Ligação de Vídeo do Papai Noel Personalizada pelo Nome | Noel Chama',
     description:
-      'Ligação de vídeo do Papai Noel personalizada pelo nome (cerca de 15s, 30s ou 60s) ou Áudio Mágico a partir de R$ 4,90. Direto no Safari e Chrome.',
+      'Ligação de vídeo do Papai Noel personalizada pelo nome da criança: chamada ao vivo em português, sem baixar app, com Pix a partir de R$ 4,90. Presente mágico de Natal.',
     path: '/',
   },
   reembolso: {
@@ -105,7 +106,7 @@ const TRUST_PAGE_SEO: Record<
   suporte: {
     title: 'Suporte aos Pais & WhatsApp | Chamada Mágica do Papai Noel',
     description:
-      'Atendimento direto via WhatsApp e e-mail para recuperar Link Mágico, confirmar Pix via Asaas e ajustar áudio no iPhone Safari ou Android Chrome.',
+      'Atendimento direto via WhatsApp e e-mail para recuperar Link Mágico, confirmar Pix via Mercado Pago e ajustar áudio no iPhone Safari ou Android Chrome.',
     path: '/suporte',
   },
 };
@@ -116,8 +117,19 @@ const ADMIN_TOKEN_SESSION_KEY = 'santa_admin_token';
 const REF_STORAGE_KEY = 'santa_ref_id';
 const SAVED_MAGICS_KEY = 'santa_my_magics';
 
+// Tela de preparação antes da chamada ao vivo: dá tempo de o pai entregar
+// o aparelho para a criança antes de o Papai Noel entrar.
+const PREPARE_COUNTDOWN_SECONDS = 5;
+
 function isInternalPreviewHost(hostname: string): boolean {
   return /^ais-(?:dev|pre)-/i.test(hostname) && /\.run\.app$/i.test(hostname);
+}
+
+// Hosts tratados como desenvolvimento local (sem exigência de senha/Token Admin
+// para o Modo Teste). Espelha `isLocalhostRequest` do server.ts.
+function isLocalhostHostname(hostname: string): boolean {
+  const host = (hostname || '').toLowerCase();
+  return !host || host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0';
 }
 
 function resolveDefaultAppUrl(): string {
@@ -410,7 +422,10 @@ export default function App() {
       }
     }
 
-    const rawPagamentoFlag = params?.get('pagamento') === 'ok';
+    const mpCollectionStatus = (params?.get('collection_status') || '').trim().toLowerCase();
+    const mpPaymentStatus = (params?.get('status') || '').trim().toLowerCase();
+    const mpApproved = mpCollectionStatus === 'approved' || mpPaymentStatus === 'approved';
+    const rawPagamentoFlag = params?.get('pagamento') === 'ok' || mpApproved;
     let lastStoredPaymentId = '';
     if (typeof window !== 'undefined') {
       try {
@@ -419,13 +434,19 @@ export default function App() {
         lastStoredPaymentId = '';
       }
     }
-    const pagamentoId = (params?.get('id')?.trim() || lastStoredPaymentId || '').trim();
+    const mpPaymentIdParam = (params?.get('payment_id') || params?.get('collection_id') || '').trim();
+    const pagamentoId = (
+      params?.get('id')?.trim() ||
+      mpPaymentIdParam ||
+      lastStoredPaymentId ||
+      ''
+    ).trim();
     const pagamentoOk = rawPagamentoFlag;
     const debugQueryFlag = params?.get('debug') === 'true';
     const debugQueryAdminToken = params?.get('adminToken')?.trim() || '';
 
     const audioFromUrl = decodeAudioMagicFromUrl();
-    if (audioFromUrl) {
+    if (audioFromUrl && !mpApproved) {
       return {
         config: audioFromUrl.config,
         isAudioLink: true,
@@ -442,7 +463,7 @@ export default function App() {
     }
 
     const fromUrl = decodeMagicConfigFromUrl();
-    if (fromUrl) {
+    if (fromUrl && !mpApproved) {
       return {
         config: fromUrl.config,
         isAudioLink: false,
@@ -458,7 +479,7 @@ export default function App() {
       };
     }
 
-    // Restore pending config when returning from Asaas checkout
+    // Restore pending config when returning from Mercado Pago checkout
     let restoredConfig = DEFAULT_CONFIG;
     if (typeof window !== 'undefined' && pagamentoOk) {
       try {
@@ -528,7 +549,7 @@ export default function App() {
   const [copiedWebViewUrl, setCopiedWebViewUrl] = useState<boolean>(false);
 
   // Payment, Token, Parent Profile & Referrals state
-  const [asaasLinks, setAsaasLinks] = useState<AsaasPlanLinks>(DEFAULT_ASAAS_LINKS);
+  const [mercadoPagoLinks, setMercadoPagoLinks] = useState<MercadoPagoPlanLinks>(DEFAULT_MERCADOPAGO_LINKS);
   const [publicAppUrl, setPublicAppUrl] = useState<string>(() => resolveDefaultAppUrl());
   const [trustConfig, setTrustConfig] = useState<PublicTrustConfig>(DEFAULT_TRUST_CONFIG);
   const [entitlementToken, setEntitlementToken] = useState<string | null>(null);
@@ -913,12 +934,12 @@ export default function App() {
     [appendSavedMagic, parentProfile?.parentId]
   );
 
-  // Bootstrap: load Asaas links + APP_URL, restore parent session, verify payment callback or link token
+  // Bootstrap: load Mercado Pago links + APP_URL, restore parent session, verify payment callback or link token
   useEffect(() => {
     void fetch('/api/pay/config')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: {appUrl?: string; links?: AsaasPlanLinks; trust?: PublicTrustConfig} | null) => {
-        if (data?.links) setAsaasLinks(data.links);
+      .then((data: {appUrl?: string; links?: MercadoPagoPlanLinks; trust?: PublicTrustConfig} | null) => {
+        if (data?.links) setMercadoPagoLinks(data.links);
         if (data?.appUrl) setPublicAppUrl(data.appUrl);
         if (data?.trust) setTrustConfig(data.trust);
       })
@@ -967,7 +988,7 @@ export default function App() {
       .catch(() => undefined);
 
     const bootstrapTokenOrPayment = async () => {
-      // 1) Asaas checkout return: ?pagamento=ok&id=<paymentId> (or last stored paymentId)
+      // 1) Mercado Pago checkout return: ?pagamento=ok&id=<paymentId> (or last stored paymentId)
       if (initialState.pagamentoOk) {
         if (!initialState.pagamentoId) {
           setIsConfirmingPayment(false);
@@ -996,7 +1017,7 @@ export default function App() {
             error?: string;
           };
           if (!res.ok || !data.paid || !data.token || !data.planId) {
-            throw new Error(data.error || 'Não foi possível confirmar o pagamento no Asaas.');
+            throw new Error(data.error || 'Não foi possível confirmar o pagamento no Mercado Pago.');
           }
           try {
             sessionStorage.removeItem(LAST_PAYMENT_ID_KEY);
@@ -1025,74 +1046,108 @@ export default function App() {
         return;
       }
 
-      // 2) Magic Link (/?chamada=...) or Audio Link (/?audio=...): MUST have valid HMAC token
+      // 2) Magic Link (/?chamada=...) or Audio Link (/?audio=...): MUST have valid HMAC token.
+      // Em localhost, se o token estiver ausente/inválido em um link de debug (?chamada=true),
+      // destravamos o Modo Teste automaticamente (sem senha/ADMIN_TOKEN) para o fluxo nunca
+      // ficar preso em "1/3 Validando pagamento" durante os testes locais.
       if (initialState.isAudioLink || initialState.isVideoLink) {
         setIsConfirmingPayment(true);
         const targetType = initialState.isAudioLink ? 'audio' : 'video';
-        if (!initialState.linkToken) {
-          setCheckoutGate({
-            config: initialState.config,
-            sourceType: targetType,
-            reason: 'Este link ainda não possui confirmação de pagamento válida.',
-          });
-          setIsConfirmingPayment(false);
-          return;
+        const isLocalhost =
+          typeof window !== 'undefined' && isLocalhostHostname(window.location.hostname);
+
+        let activeLinkToken: string | null = initialState.linkToken;
+        let validatedPlanId: PlanId | null = null;
+        let validatedAsDebug = false;
+
+        if (activeLinkToken) {
+          try {
+            const res = await fetch('/api/pay/validate-token', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                token: activeLinkToken,
+                planId: initialState.config.planId,
+              }),
+            });
+            const data = (await res.json()) as {
+              valid?: boolean;
+              planId?: PlanId;
+              debug?: boolean;
+              childName?: string;
+              error?: string;
+            };
+            if (res.ok && data.valid && data.planId) {
+              validatedPlanId = data.planId;
+              validatedAsDebug = Boolean(data.debug);
+            }
+          } catch {
+            // Sem token válido: cai no fallback de localhost ou no checkout gate abaixo.
+          }
+        }
+
+        // Fallback de desenvolvimento: em localhost um link de debug (?chamada=true)
+        // nunca deve travar por falta de token. O servidor libera o Modo Teste sem senha.
+        if ((!activeLinkToken || !validatedPlanId) && isLocalhost && initialState.isDebugUrl) {
+          try {
+            const unlockRes = await fetch('/api/debug/unlock-all-plans', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+            });
+            const unlockData = (await unlockRes.json()) as {
+              token?: string;
+              planId?: PlanId;
+            };
+            if (unlockRes.ok && unlockData.token) {
+              activeLinkToken = unlockData.token;
+              validatedPlanId = unlockData.planId || 'familia';
+              validatedAsDebug = true;
+            }
+          } catch {
+            // Mantém o checkout gate como último recurso.
+          }
         }
 
         try {
-          const res = await fetch('/api/pay/validate-token', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              token: initialState.linkToken,
-              planId: initialState.config.planId,
-            }),
-          });
-          const data = (await res.json()) as {
-            valid?: boolean;
-            planId?: PlanId;
-            debug?: boolean;
-            childName?: string;
-            error?: string;
-          };
-          if (!res.ok || !data.valid || !data.planId) {
+          if (!activeLinkToken || !validatedPlanId) {
             setCheckoutGate({
               config: initialState.config,
               sourceType: targetType,
-              reason: data.error || 'Token expirado ou inválido. Conclua o pagamento para liberar.',
+              reason: 'Token expirado ou inválido. Conclua o pagamento para liberar.',
             });
             return;
           }
 
-          setEntitlementToken(initialState.linkToken);
-          entitlementTokenRef.current = initialState.linkToken;
-          setPaidPlanId(data.planId);
-          if (data.debug) {
+          const resolvedToken = activeLinkToken;
+          const resolvedPlanId = validatedPlanId;
+
+          setEntitlementToken(resolvedToken);
+          entitlementTokenRef.current = resolvedToken;
+          setPaidPlanId(resolvedPlanId);
+          if (validatedAsDebug) {
             setDebugModeActive(true);
           }
 
-          if (initialState.isAudioLink || (initialState.isDebugUrl && initialState.config.planId === 'audio')) {
+          if (
+            initialState.isAudioLink ||
+            (initialState.isDebugUrl && initialState.config.planId === 'audio')
+          ) {
             screenRef.current = 'audio-magic';
             setScreen('audio-magic');
             void generateAudioMagicFromServer(
               initialState.config,
               initialState.initialAudioText,
-              initialState.linkToken
+              resolvedToken
             );
           } else if (initialState.isDebugUrl) {
             setHasCustomConfig(true);
-            void prepareGreetingFromServer(initialState.config, initialState.linkToken);
-            screenRef.current = 'incoming';
-            setScreen('incoming');
+            startCallPreparation({
+              targetConfig: initialState.config,
+              linkToken: resolvedToken,
+            });
           } else {
             setHasCustomConfig(true);
           }
-        } catch {
-          setCheckoutGate({
-            config: initialState.config,
-            sourceType: targetType,
-            reason: 'Não foi possível validar o token deste link agora.',
-          });
         } finally {
           setIsConfirmingPayment(false);
         }
@@ -1386,65 +1441,76 @@ export default function App() {
     void generateAudioMagicFromServer(config);
   };
 
+  const clearCountdownTimer = useCallback(() => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+  }, []);
+
+  // Fluxo único de preparação: mostra a contagem regressiva ("Prepare-se! Passe o
+  // celular para a criança...") antes de a ligação tocar/entrar ao vivo. Usado tanto
+  // pelo painel dos pais quanto pelo botão da home / link mágico.
+  const startCallPreparation = useCallback(
+    (options?: {targetConfig?: CallConfig; linkToken?: string | null}) => {
+      const targetConfig = options?.targetConfig ?? config;
+      const activeToken = options?.linkToken ?? entitlementTokenRef.current;
+      if (!activeToken) {
+        setCheckoutGate({
+          config: targetConfig,
+          sourceType: targetConfig.planId === 'audio' ? 'audio' : 'video',
+          reason: 'Conclua o pagamento do plano antes de iniciar a ligação.',
+        });
+        return;
+      }
+      if (targetConfig.planId === 'audio') {
+        handleGenerateAudioMagicFromParent();
+        return;
+      }
+      setHasCustomConfig(true);
+      setPrepareError(null);
+      setPreparedMedia(null);
+      setCountdownSeconds(PREPARE_COUNTDOWN_SECONDS);
+      screenRef.current = 'countdown';
+      setScreen('countdown');
+
+      void prepareGreetingFromServer(targetConfig, options?.linkToken ?? undefined);
+
+      clearCountdownTimer();
+      const deadlineMs = Date.now() + PREPARE_COUNTDOWN_SECONDS * 1000;
+      countdownTimerRef.current = window.setInterval(() => {
+        const remainingMs = Math.max(0, deadlineMs - Date.now());
+        const remainingSec = Math.ceil(remainingMs / 1000);
+        setCountdownSeconds(remainingSec);
+
+        if (remainingMs <= 0) {
+          clearCountdownTimer();
+          screenRef.current = 'incoming';
+          setScreen('incoming');
+        }
+      }, 100);
+    },
+    [
+      clearCountdownTimer,
+      config,
+      handleGenerateAudioMagicFromParent,
+      prepareGreetingFromServer,
+    ]
+  );
+
   const handleStartDirectFromHome = () => {
-    if (!entitlementToken) {
-      setCheckoutGate({
-        config,
-        sourceType: config.planId === 'audio' ? 'audio' : 'video',
-        reason: 'Conclua o pagamento do plano para liberar a chamada.',
-      });
-      return;
-    }
-    if (config.planId === 'audio') {
-      handleGenerateAudioMagicFromParent();
-      return;
-    }
-    void prepareGreetingFromServer(config);
-    screenRef.current = 'incoming';
-    setScreen('incoming');
+    startCallPreparation();
   };
 
   const handleStartCountdownFromParent = () => {
-    if (!entitlementToken) {
-      setCheckoutGate({
-        config,
-        sourceType: config.planId === 'audio' ? 'audio' : 'video',
-        reason: 'Conclua o pagamento do plano antes de iniciar a ligação.',
-      });
-      return;
-    }
-    if (config.planId === 'audio') {
-      handleGenerateAudioMagicFromParent();
-      return;
-    }
-    setHasCustomConfig(true);
-    setPrepareError(null);
-    setPreparedMedia(null);
-    setCountdownSeconds(10);
-    screenRef.current = 'countdown';
-    setScreen('countdown');
+    startCallPreparation();
+  };
 
-    void prepareGreetingFromServer(config);
-
-    if (countdownTimerRef.current !== null) {
-      window.clearInterval(countdownTimerRef.current);
-    }
-
-    const deadlineMs = Date.now() + 10000;
-    countdownTimerRef.current = window.setInterval(() => {
-      const remainingMs = Math.max(0, deadlineMs - Date.now());
-      const remainingSec = Math.ceil(remainingMs / 1000);
-      setCountdownSeconds(remainingSec);
-
-      if (remainingMs <= 0) {
-        if (countdownTimerRef.current !== null) {
-          window.clearInterval(countdownTimerRef.current);
-          countdownTimerRef.current = null;
-        }
-        screenRef.current = 'incoming';
-        setScreen('incoming');
-      }
-    }, 100);
+  // "Atender agora": pula o tempo restante da preparação e vai direto para o toque.
+  const handleAcceptNowFromPreparation = () => {
+    clearCountdownTimer();
+    screenRef.current = 'incoming';
+    setScreen('incoming');
   };
 
   const handleCancelCountdown = () => {
@@ -1534,7 +1600,7 @@ export default function App() {
 
   const checkoutPlan =
     PLANS.find((p) => p.id === checkoutGate?.config.planId) || PLANS[3];
-  const checkoutAsaasUrl = checkoutGate ? asaasLinks[checkoutGate.config.planId] : null;
+  const checkoutMercadoPagoUrl = checkoutGate ? mercadoPagoLinks[checkoutGate.config.planId] : null;
 
   const isProdMode = import.meta.env.PROD || debugStatus?.environment === 'production';
   const canUseDebugMode = !isProdMode || hasVerifiedAdminSession;
@@ -1601,6 +1667,8 @@ export default function App() {
           className="fixed w-px h-px opacity-0 pointer-events-none overflow-hidden -z-10"
         >
           <video src="/videos/santa-hello.mp4" preload="auto" muted playsInline />
+          <video src="/videos/santa-talking.mp4" preload="auto" muted playsInline />
+          <video src="/videos/santa-listening.mp4" preload="auto" muted playsInline />
           <video src="/videos/santa-goodbye.mp4" preload="auto" muted playsInline />
         </div>
       )}
@@ -1741,7 +1809,7 @@ export default function App() {
             </div>
 
             <div className="space-y-2.5">
-              {isSafeHttpUrl(checkoutAsaasUrl) ? (
+              {isSafeHttpUrl(checkoutMercadoPagoUrl) ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -1757,7 +1825,7 @@ export default function App() {
                     } catch {
                       // Ignore
                     }
-                    window.location.href = checkoutAsaasUrl;
+                    window.location.href = checkoutMercadoPagoUrl;
                   }}
                   className="w-full min-h-[50px] px-5 rounded-xl bg-[#D4AF37] text-[#0B0C10] font-bold text-sm flex items-center justify-center gap-2 hover:bg-[#E5C454] cursor-pointer"
                 >
@@ -2287,7 +2355,7 @@ export default function App() {
           onGenerateAudioMagic={handleGenerateAudioMagicFromParent}
           isGeneratingAudio={isGeneratingAudioMagic}
           error={prepareError}
-          asaasLinks={asaasLinks}
+          mercadoPagoLinks={mercadoPagoLinks}
           entitlementToken={entitlementToken}
           paidPlanId={paidPlanId}
           parentId={parentProfile?.parentId}
@@ -2338,22 +2406,39 @@ export default function App() {
       )}
 
       {screen === 'countdown' && (
-        <div className="fixed inset-0 z-40 flex flex-col items-center justify-center px-6 text-center bg-[#0B0C10]/95 backdrop-blur-md">
+        <div
+          data-testid="preparation-screen"
+          className="fixed inset-0 z-40 flex flex-col items-center justify-center px-6 text-center bg-[#0B0C10]/95 backdrop-blur-md"
+        >
           <div className="w-full max-w-sm rounded-3xl border border-[#D4AF37]/35 bg-[#13151C] p-8 space-y-6 shadow-2xl">
             <p className="text-xs font-medium tracking-widest uppercase text-[#D4AF37]">
-              Entregue o celular para {config.childName}
+              Prepare-se!
             </p>
             <div
+              data-testid="preparation-countdown"
               className="text-7xl font-semibold text-[#F5D97E] tabular-nums"
               style={{fontFamily: 'var(--font-mono)'}}
             >
               {countdownSeconds}s
             </div>
             <p className="text-sm text-[#C7C2B6] leading-relaxed">
+              Passe o celular para {config.childName || 'a criança'} e segure firme que o Papai
+              Noel vai entrar ao vivo!
+            </p>
+            <p className="text-xs text-[#A8A396] leading-relaxed">
               {isPreparingCall
                 ? 'O Papai Noel está lendo a cartinha e preparando a ligação...'
                 : 'Tudo pronto! O telefone vai tocar em instantes.'}
             </p>
+            <button
+              type="button"
+              data-testid="accept-now"
+              onClick={handleAcceptNowFromPreparation}
+              className="w-full min-h-[52px] rounded-xl bg-emerald-500 text-[#0B0C10] font-bold text-base flex items-center justify-center gap-2 hover:bg-emerald-400 active:scale-[0.98] transition-all cursor-pointer shadow-[0_12px_32px_rgba(16,185,129,0.35)]"
+            >
+              <PhoneCall className="w-5 h-5" aria-hidden="true" />
+              <span>Atender agora</span>
+            </button>
             <button
               type="button"
               onClick={handleCancelCountdown}

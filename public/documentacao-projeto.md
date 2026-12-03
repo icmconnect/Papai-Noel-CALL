@@ -1,13 +1,13 @@
 # Arquitetura e Documentação Técnica — Chamada Mágica do Papai Noel
 
 > **Documento sincronizado com o código atual do repositório em 30/11/2026.**
-> Descreve fielmente toda a árvore de pastas e subpastas, variáveis de ambiente, rotas backend/frontend, integrações Asaas + Firestore, Modo Debug Global, máquina de estados da chamada, sincronia por duração decodificada real (`durationMs`), crossfades A/B e preload progressivo de vídeo, pipeline de voz/DSP (Gemini TTS + WaveShaper `-1 dBFS` + normalização `0.89`), banco de vozes em disco (129 WAVs), resiliência operacional e painel administrativo (`/admin`).
+> Descreve fielmente toda a árvore de pastas e subpastas, variáveis de ambiente, rotas backend/frontend, integrações Mercado Pago + Firestore, Modo Debug Global, máquina de estados da chamada, sincronia por duração decodificada real (`durationMs`), crossfades A/B e preload progressivo de vídeo, pipeline de voz/DSP (Gemini TTS + WaveShaper `-1 dBFS` + normalização `0.89`), banco de vozes em disco (129 WAVs), resiliência operacional e painel administrativo (`/admin`).
 
 ---
 
 ## 1. Visão Geral da Arquitetura
 
-O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v4** servida por um backend **Node.js + Express** (`server.ts`) com suporte a **PWA** (`vite-plugin-pwa`, Service Worker customizado em `src/sw.js` compatível com `Range` requests de vídeo MP4 no iOS Safari) e persistência em **Cloud Firestore** (`firebase-admin` / coleção `asaas_buyers`) com fallback em memória.
+O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v4** servida por um backend **Node.js + Express** (`server.ts`) com suporte a **PWA** (`vite-plugin-pwa`, Service Worker customizado em `src/sw.js` compatível com `Range` requests de vídeo MP4 no iOS Safari) e persistência em **Cloud Firestore** (`firebase-admin` / coleção `mercadopago_buyers`) com fallback em memória.
 
 ### Principais Capacidades e Melhorias Implementadas
 1. **Chamadas de Vídeo Personalizadas (4 planos de vídeo: `15s`, `30s`, `60s`, `familia`)**:
@@ -29,9 +29,9 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 2. **Plano "Áudio Mágico" (`audio` — R$ 4,90)**:
    - Exibe título `"Áudio Mágico"` com `"SÓ ÁUDIO · SEM CHAMADA"` (sem tag `"ISCA"`).
    - Gera mensagem de voz personalizada (`POST /api/santa/audio`) com 1 TTS + 1 retry em `429` + fallback automático para clipe genérico do banco (`ola_generico.wav`), entregue por link único (`/?audio=...&token=...`), card PNG (`1080×1350`) usando o domínio oficial (`APP_URL` / origem limpa), download, WhatsApp e auto-retry.
-3. **Prévia de Voz de 5s + Checkout Asaas Completo + Firestore**:
+3. **Prévia de Voz de 5s + Checkout Mercado Pago Completo + Firestore**:
    - No `ParentPanel.tsx`, o botão **"🔊 Ouvir prévia da voz (5s)"** reproduz `/audio/bank/ola_<slug>.wav` (ou `ola_generico.wav`) direto do disco, com cap e fade-out em `5000ms` e custo **zero** de TTS antes do pagamento.
-   - Criação de link de pagamento (`POST /api/pay/create-link`), QR Code Pix transparente (`POST /api/pay/create-pix`), polling (`GET /api/pay/status/:paymentId`), webhook assinado (`POST /api/pay/asaas`), confirmação direta (`POST /api/pay/confirm`) e persistência na coleção Firestore **`asaas_buyers`**.
+   - Criação de link de pagamento (`POST /api/pay/create-link`), QR Code Pix transparente (`POST /api/pay/create-pix`), polling (`GET /api/pay/status/:paymentId`), webhook assinado (`POST /api/webhooks/mercadopago`), confirmação direta (`POST /api/pay/confirm`) e persistência na coleção Firestore **`mercadopago_buyers`**.
 4. **Modo Debug Global Multi-Domínio**:
    - `GET /api/debug/status` e `POST /api/debug/unlock-all-plans` funcionam em `localhost`, `ais-pre-*.run.app` e domínios customizados, protegidos por `ADMIN_TOKEN` (`x-admin-token` via `sessionStorage` ou `?debug=true&adminToken=...`).
    - Switch **"🔓 Modo Teste (Sem Pagamento)"** e badge **"MODO DEBUG ATIVO"** no `ParentPanel.tsx` para pular checkout em testes autorizados.
@@ -39,12 +39,12 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
    - Lista `TOP_NAMES` (**120 nomes brasileiros**) + **9 clipes genéricos** (`ola_generico`, `ponte_generica`, 4 despedidas por motivo, `despedida_generica`, `reply_fallback_1`, `reply_fallback_2`) = **129 arquivos WAV** normalizados para pico **`0.89`**, além de suporte a `extraNames` via `DebugPanel.tsx` e grade clicável (`GET /api/bank/names`).
    - **Modo Bank-First (T9)**: Ato 1 (`greeting`) usa `ola_<slug>.wav/.mp3` do banco em todos os planos quando o nome existir (TTS ao vivo apenas se não estiver no banco); Ato 3 (`farewell`) usa sempre o banco (`0 TTS`); plano `15s` opera com `0 TTS` quando o nome está no banco; planos `30s`/`60s`/`familia` concentram elogio + conselho + pergunta do presente apenas no `bridge` (`1 TTS`).
    - **Geração em Lote Batch-Safe (T10)**: `POST /api/admin/bank/generate` aceita `maxPerDay` (padrão `90`), pula arquivos já existentes (`> 500 bytes`) e retorna `{ gerados, restantes, retomarAmanha }` sem erro ao atingir o teto diário; `DebugPanel.tsx` exibe barra de progresso do lote e botão **"Continuar lote"**.
-   - Painel `/admin` protegido por `ADMIN_TOKEN` com compradores (`asaas_buyers`), pagamentos Asaas, pais, indicações (5 -> 1), banco de áudios e exportação CSV segura.
+   - Painel `/admin` protegido por `ADMIN_TOKEN` com compradores (`mercadopago_buyers`), pagamentos Mercado Pago, pais, indicações (5 -> 1), banco de áudios e exportação CSV segura.
 6. **Hardening Operacional & Resiliência**:
    - Rate limiters por IP em criação de PIX (`10 req/min`) e link de pagamento (`12 req/min`), além de `/api/santa/reply` e `/api/santa/audio`.
    - Self keep-alive ping a cada `4 minutos` (`keepAliveTimer.unref()`) para evitar cold start.
    - `GET /api/health` expõe `firestoreConnected`, `ttsCallsToday` (contador diário de chamadas TTS ao vivo), **`bankCount`**, **`bankMissing`**, chaves ativas e modelo/voz configurados.
-   - Alertas operacionais automáticos via Resend (`sendOperationalAlertViaResend`) para `tts-429`, **`tts-daily-80` (> 80 chamadas TTS/dia)**, `asaas-webhook` e `pix-create`.
+   - Alertas operacionais automáticos via Resend (`sendOperationalAlertViaResend`) para `tts-429`, **`tts-daily-80` (> 80 chamadas TTS/dia)**, `mercadopago-webhook` e `pix-create`.
 
 ---
 
@@ -56,7 +56,7 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 │   └── artifacts/
 │       └── brain/
 │           └── d32a98c0-7642-4ea9-93fc-b7209c48cdcd/
-├── .env.example                       # Modelo de variáveis de ambiente (Gemini, Asaas, Firebase, Admin, Resend, App URL)
+├── .env.example                       # Modelo de variáveis de ambiente (Gemini, Mercado Pago, Firebase, Admin, Resend, App URL)
 ├── .gitignore                         # Regras de exclusão Git
 ├── ARQUITETURA_E_DOCUMENTACAO.md      # Documentação técnica principal na raiz
 ├── bun.lock                           # Lockfile presente no ambiente
@@ -64,7 +64,7 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 ├── index.html                         # HTML raiz (pt-BR, SEO, Open Graph, Twitter Card, JSON-LD Product+5 Offers e FAQPage)
 ├── metadata.json                      # Metadados do app, permissões (câmera/microfone) e MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API
 ├── package.json                       # Scripts (dev, start, build, preview, clean, lint) e dependências
-├── server.ts                          # Backend Express + Vite dev middleware + Gemini Text/TTS + Asaas + Firestore + Bank + Alerts + Keep-Alive
+├── server.ts                          # Backend Express + Vite dev middleware + Gemini Text/TTS + Mercado Pago + Firestore + Bank + Alerts + Keep-Alive
 ├── tsconfig.json                      # Configuração TypeScript (ES2022, ESNext, bundler, noEmit)
 ├── vite.config.ts                     # Vite 8 + React + Tailwind v4 + VitePWA (injectManifest)
 │
@@ -97,17 +97,17 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
     ├── index.css                      # Tailwind CSS v4 (@import "tailwindcss";), animações e safe-area iOS
     ├── main.tsx                       # Entrypoint React + registro PWA
     ├── sw.js                          # Service Worker customizado (cache estático + pass-through de Range MP4 no iOS)
-    ├── types.ts                       # Tipos e constantes: PlanId, PLANS ("cerca de 15s/30s/60s"), PreparedCallMedia, PixCreateResponse, AsaasBuyer*
+    ├── types.ts                       # Tipos e constantes: PlanId, PLANS ("cerca de 15s/30s/60s"), PreparedCallMedia, PixCreateResponse, Mercado PagoBuyer*
     │
     ├── components/                    # Componentes de UI e telas da aplicação
-    │   ├── AdminScreen.tsx            # Painel /admin (login ADMIN_TOKEN, compradores Firestore, Asaas, pais, indicações, banco e CSV)
+    │   ├── AdminScreen.tsx            # Painel /admin (login ADMIN_TOKEN, compradores Firestore, Mercado Pago, pais, indicações, banco e CSV)
     │   ├── AudioMagicScreen.tsx       # Tela Áudio Mágico (player, card PNG 1080x1350 com URL limpa/pílula ajustada, WhatsApp, auto-retry)
     │   ├── DebugPanel.tsx             # Estúdio de Voz (4 prebuilt + Voice Design), grade de 120 nomes (GET /api/bank/names), extraNames e status
     │   ├── HomeScreen.tsx             # Página inicial, Lista dos Bonzinhos, portão matemático dos pais e FAQ acessível
     │   ├── IncomingCallScreen.tsx     # Tela de chamada recebida com toque Web Audio, vibração e Atender/Recusar
     │   ├── OfflineIndicator.tsx       # Banner de aviso offline
     │   ├── PWAInstallButton.tsx       # Botão e guia de instalação PWA (Android/iOS)
-    │   ├── ParentPanel.tsx            # Painel dos pais (5 planos, prévia de voz 5s do banco, Pix/Checkout Asaas, Modo Teste, Link Mágico)
+    │   ├── ParentPanel.tsx            # Painel dos pais (5 planos, prévia de voz 5s do banco, Pix/Checkout Mercado Pago, Modo Teste, Link Mágico)
     │   ├── SnowfallBackground.tsx     # Efeito de neve decorativa em CSS
     │   └── VideoCallScreen.tsx        # Chamada 9:16 (preload progressivo hello/goodbye, crossfade 700ms/300ms, sync durationMs, PiP gracioso, mic 40px)
     │
@@ -133,12 +133,12 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 | `APP_URL` / `VITE_APP_URL` | Recomendada | Domínio oficial (`https://noelchama.com.br`) usado em links, card PNG, `sitemap.xml`, `robots.txt` e `llms.txt`. |
 | `SECRET` | Recomendada em prod | Segredo HMAC-SHA256 dos tokens de direito e cookie `santa_parent_session`. |
 | `ADMIN_TOKEN` | Para `/admin`, Bank e Debug em prod | Token exigido via `x-admin-token` (ou `?debug=true&adminToken=...` no unlock) para rotas administrativas e Modo Teste fora de dev. |
-| `ASAAS_API_KEY` | Para Pix/Links/Confirmação Asaas | Chave da API Asaas (`access_token`) usada em `/api/pay/create-link`, `/api/pay/create-pix`, `/api/pay/status/:id`, `/api/pay/confirm` e `/api/admin/overview`. |
-| `ASAAS_ENV` / `ASAAS_API_URL` | Opcional | `'sandbox'` usa `https://api-sandbox.asaas.com/v3`; `'production'` usa `https://api.asaas.com/v3` (ou URL customizada). |
-| `ASAAS_WEBHOOK_TOKEN` | Para webhook Asaas | Token/segredo para validar `asaas-access-token` ou `x-asaas-signature` HMAC-SHA256 em `POST /api/pay/asaas`. |
-| `ASAAS_LINK_15S`, `ASAAS_LINK_30S`, `ASAAS_LINK_60S`, `ASAAS_LINK_FAMILIA`, `ASAAS_LINK_AUDIO` | Opcional (fallback) | URLs estáticas de checkout Asaas usadas quando links dinâmicos não são criados. |
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | Para Firestore | JSON inline ou caminho para `service-account.json` usado pelo `firebase-admin` para persistir a coleção `asaas_buyers`. |
-| `RESEND_API_KEY`, `OWNER_EMAIL`, `RESEND_FROM_EMAIL` | Opcional | Envio de Links Mágicos, digest diário de pais e **alertas operacionais** (`tts-429`, `asaas-webhook`, `pix-create`, cooldown de 10 min). |
+| `MERCADOPAGO_ACCESS_TOKEN` | Para Pix/Links/Confirmação Mercado Pago | Chave da API Mercado Pago (`access_token`) usada em `/api/pay/create-link`, `/api/pay/create-pix`, `/api/pay/status/:id`, `/api/pay/confirm` e `/api/admin/overview`. |
+| `MERCADOPAGO_ENV` / `MERCADOPAGO_API_URL` | Opcional | `'sandbox'` usa `https://api.mercadopago.com`; `'production'` usa `https://api.mercadopago.com` (ou URL customizada). |
+| `MERCADOPAGO_WEBHOOK_SECRET` | Para webhook Mercado Pago | Token/segredo para validar `x-signature` ou `x-signature` HMAC-SHA256 em `POST /api/webhooks/mercadopago`. |
+| `MERCADOPAGO_LINK_15S`, `MERCADOPAGO_LINK_30S`, `MERCADOPAGO_LINK_60S`, `MERCADOPAGO_LINK_FAMILIA`, `MERCADOPAGO_LINK_AUDIO` | Opcional (fallback) | URLs estáticas de checkout Mercado Pago usadas quando links dinâmicos não são criados. |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | Para Firestore | JSON inline ou caminho para `service-account.json` usado pelo `firebase-admin` para persistir a coleção `mercadopago_buyers`. |
+| `RESEND_API_KEY`, `OWNER_EMAIL`, `RESEND_FROM_EMAIL` | Opcional | Envio de Links Mágicos, digest diário de pais e **alertas operacionais** (`tts-429`, `mercadopago-webhook`, `pix-create`, cooldown de 10 min). |
 | `PORT` / `NODE_ENV` | Runtime | Porta HTTP (padrão `3000`) e modo `production` vs `development`. |
 
 ---
@@ -233,26 +233,26 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 ## 6. Segurança, Pagamentos, Firestore, Rotas e Hardening
 
 ### 6.1. Segurança e Firestore (`server.ts` & `firestore.rules`)
-- **Firestore (`asaas_buyers`)**: `firestore.rules` bloqueia leitura/escrita direta no cliente (`allow read, write: if false;`). Toda persistência acontece no backend via `firebase-admin` (com fallback automático para `asaasBuyersFallbackMap` em memória).
+- **Firestore (`mercadopago_buyers`)**: `firestore.rules` bloqueia leitura/escrita direta no cliente (`allow read, write: if false;`). Toda persistência acontece no backend via `firebase-admin` (com fallback automático para `buyersFallbackMap` em memória).
 - **Validação (`validateParentFields`)**: `childName <= 60`, `praise <= 120`, `advice <= 120`, bloqueio de ofensas e prompt injection.
 - **Tokens HMAC-SHA256 (`verifyEntitlementToken`)** & **Cookie `santa_parent_session`** (`HttpOnly`, `SameSite=None`, `Partitioned`).
 - **Proteção Admin (`requireAdminToken`)**: comparação com `crypto.timingSafeEqual` via `x-admin-token` (armazenado apenas em `sessionStorage` no cliente).
 - **Hardening Operacional**:
   - Limitadores de taxa por IP: `checkPayPixRateLimit` (`10 req/min`), `checkPayLinkRateLimit` (`12 req/min`), além de `checkReplyRateLimit` e `checkAudioRateLimit`.
   - Keep-alive automático a cada `4 minutos` (`fetch('http://127.0.0.1:${PORT}/api/health')` com `.unref()`).
-  - `sendOperationalAlertViaResend`: envia alerta por e-mail para `OWNER_EMAIL` em falhas críticas de `tts-429`, `asaas-webhook` e `pix-create` (com cooldown de `10 minutos` por categoria).
+  - `sendOperationalAlertViaResend`: envia alerta por e-mail para `OWNER_EMAIL` em falhas críticas de `tts-429`, `mercadopago-webhook` e `pix-create` (com cooldown de `10 minutos` por categoria).
 
 ### 6.2. Mapa Completo de Rotas Backend (`server.ts`)
 | Método & Rota | Auth / Limite | Função |
 | :--- | :--- | :--- |
 | `GET /api/health` | Pública | Status das chaves Gemini (`keysConfigured`), `firestoreConnected`, **`ttsCallsToday`**, **`bankCount`**, **`bankMissing`** e modelo/voz padrão ativos. |
-| `GET /api/pay/config` | Pública | Retorna `appUrl` resolvido e URLs Asaas por plano. |
+| `GET /api/pay/config` | Pública | Retorna `appUrl` resolvido e URLs Mercado Pago por plano. |
 | `POST /api/pay/validate-token` | Token HMAC | Valida token de Link Mágico (`/?chamada=...`) ou Áudio (`/?audio=...`). |
-| `POST /api/pay/create-link` | Pública + Rate limit (`12/min`) | Cria Payment Link dinâmico na API Asaas (`/v3/paymentLinks`) ou retorna fallback. |
-| `POST /api/pay/create-pix` | Pública + Rate limit (`10/min`) | Cria cobrança Pix transparente na API Asaas (`/v3/payments` + QR Code), registra em `asaas_buyers` e alerta Resend em falha. |
-| `GET /api/pay/status/:paymentId` | Pública | Consulta status de pagamento (Firestore/memória + API Asaas) e emite token/magicLink quando pago. |
-| `POST /api/pay/confirm` | Pública (`paymentId`) | Confirma pagamento na API Asaas e/ou webhook, atualiza `asaas_buyers` e emite token HMAC. |
-| `POST /api/pay/asaas` | Webhook Asaas | Valida `asaas-access-token` ou `x-asaas-signature`, registra pagamento, atualiza Firestore, conta `?ref=` e alerta Resend em falha. |
+| `POST /api/pay/create-link` | Pública + Rate limit (`12/min`) | Cria Payment Link dinâmico na API Mercado Pago (`/v3/paymentLinks`) ou retorna fallback. |
+| `POST /api/pay/create-pix` | Pública + Rate limit (`10/min`) | Cria cobrança Pix transparente na API Mercado Pago (`/v3/payments` + QR Code), registra em `mercadopago_buyers` e alerta Resend em falha. |
+| `GET /api/pay/status/:paymentId` | Pública | Consulta status de pagamento (Firestore/memória + API Mercado Pago) e emite token/magicLink quando pago. |
+| `POST /api/pay/confirm` | Pública (`paymentId`) | Confirma pagamento na API Mercado Pago e/ou webhook, atualiza `mercadopago_buyers` e emite token HMAC. |
+| `POST /api/webhooks/mercadopago` | Webhook Mercado Pago | Valida `x-signature` ou `x-signature`, registra pagamento, atualiza Firestore, conta `?ref=` e alerta Resend em falha. |
 | `POST /api/parents/register` | Token HMAC | Cadastra responsável, define cookie `santa_parent_session` e enfileira digest. |
 | `GET /api/parents/me` | Cookie `santa_parent_session` | Retorna perfil, indicações, créditos e magias salvas. |
 | `POST /api/parents/save-magic` | Cookie + Token HMAC | Salva histórico de magia gerada no perfil do responsável. |
@@ -270,13 +270,13 @@ O projeto é uma aplicação full-stack **React 19 + TypeScript + Tailwind CSS v
 | `GET /api/admin/bank/list` | `x-admin-token` | Lista arquivos `.wav`/`.mp3` em `public/audio/bank/`. |
 | `POST /api/admin/bank/generate` | `x-admin-token` | Pré-gera em lote (`maxPerDay`, padrão `90`, retomando após arquivos `> 500 bytes`) os **9 clipes genéricos + 120 nomes + `extraNames`** retornando `{ gerados, restantes, retomarAmanha }`. |
 | `GET /api/admin/overview` | `x-admin-token` | Retorna pagamentos, pais, indicações/créditos e arquivos do banco. |
-| `GET /api/admin/buyers` | `x-admin-token` | Lista compradores persistidos no Firestore (`asaas_buyers`) ou fallback em memória. |
+| `GET /api/admin/buyers` | `x-admin-token` | Lista compradores persistidos no Firestore (`mercadopago_buyers`) ou fallback em memória. |
 | `GET /api/admin/buyers/:paymentId` | `x-admin-token` | Detalha comprador, submissão da criança e status do grant de chamada. |
 | `GET /robots.txt`, `/sitemap.xml`, `/llms.txt` | Pública | Diretivas SEO/GEO aplicando `APP_URL` dinamicamente. |
 
 ### 6.3. Rotas Especiais de Frontend (`src/App.tsx`)
 - `/`: Fluxo principal (`HomeScreen`, `ParentPanel`, `AudioMagicScreen`, `VideoCallScreen`, `IncomingCallScreen`, `MyMagics`), links `?chamada=...`, `?audio=...`, `?ref=...`, detecção de WebView com botão copiar link, e retorno `?pagamento=ok&id=...`.
-- `/admin` (ou `/admin?token=...`): Renderiza `AdminScreen.tsx` com tabelas operacionais (incluindo Compradores Firestore `asaas_buyers`) e botão **Exportar CSV** sanitizado.
+- `/admin` (ou `/admin?token=...`): Renderiza `AdminScreen.tsx` com tabelas operacionais (incluindo Compradores Firestore `mercadopago_buyers`) e botão **Exportar CSV** sanitizado.
 - `/debug-call`: Abre `VideoCallScreen` diretamente para diagnóstico local.
 - `/debug-tts`: Diagnóstico rápido de Audio Bank vs TTS por nome.
 - `DebugPanel.tsx` (engrenagem na Home): Simulador de Voz/Roteiro, grade interativa dos 120 nomes (`GET /api/bank/names`), campo `extraNames`, campo `ADMIN_TOKEN` (salvo em `sessionStorage`) e gerenciador do **Banco de Vozes (129 WAVs)**.

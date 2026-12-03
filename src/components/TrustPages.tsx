@@ -53,11 +53,11 @@ export const TrustFooter: React.FC<TrustFooterProps> = ({
   return (
     <footer className="relative z-10 w-full max-w-6xl mx-auto px-5 sm:px-8 pb-safe pt-6 pb-8 border-t border-white/10 space-y-5">
       <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-        {/* Selo Pix / Asaas + Compatibilidade */}
+        {/* Selo Pix / Mercado Pago + Compatibilidade */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-[#D5D0C3]">
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-emerald-500/35 bg-emerald-950/30 text-emerald-200">
             <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
-            <span className="font-semibold text-[#F7F4EC] whitespace-nowrap">Pix &amp; Asaas</span>
+            <span className="font-semibold text-[#F7F4EC] whitespace-nowrap">Pix &amp; Mercado Pago</span>
             <span aria-hidden="true" className="text-emerald-400/70">·</span>
             <span className="text-emerald-200/90 whitespace-nowrap">Pagamento criptografado</span>
           </div>
@@ -122,7 +122,7 @@ export const TrustFooter: React.FC<TrustFooterProps> = ({
           {trust.cnpj ? (
             <span className="tabular-nums">CNPJ: {trust.cnpj}</span>
           ) : (
-            <span>Cobrança e recibo fiscal emitidos via Asaas</span>
+            <span>Cobrança e recibo fiscal emitidos via Mercado Pago</span>
           )}
         </div>
 
@@ -299,7 +299,7 @@ export const TrustPageScreen: React.FC<TrustPageScreenProps> = ({
               </h1>
               <p className="text-sm sm:text-base text-[#D5D0C3] leading-relaxed max-w-2xl">
                 Queremos que a surpresa de Natal funcione perfeitamente no celular da sua família.
-                Veja abaixo quando garantimos o reenvio gratuito ou o estorno integral via Asaas.
+                Veja abaixo quando garantimos o reenvio gratuito ou o estorno integral via Mercado Pago.
               </p>
             </header>
 
@@ -330,10 +330,10 @@ export const TrustPageScreen: React.FC<TrustPageScreenProps> = ({
 
               <div className="rounded-2xl border border-white/10 bg-[#13151C]/90 p-5 sm:p-6 space-y-2.5">
                 <h2 className="text-base sm:text-lg font-semibold text-[#F7F4EC]">
-                  03. Prazo e forma de estorno (Pix e Cartão via Asaas)
+                  03. Prazo e forma de estorno (Pix e Cartão via Mercado Pago)
                 </h2>
                 <p>
-                  Todos os pagamentos são processados pelo Asaas. Pedidos aprovados têm estorno
+                  Todos os pagamentos são processados pelo Mercado Pago. Pedidos aprovados têm estorno
                   realizado para a mesma chave Pix de origem em até 2 dias úteis, ou lançamento de
                   estorno na fatura do cartão conforme o fechamento da operadora.
                 </p>
@@ -345,7 +345,7 @@ export const TrustPageScreen: React.FC<TrustPageScreenProps> = ({
                     Precisa solicitar reembolso ou reenvio?
                   </h2>
                   <p className="text-xs sm:text-sm text-[#C7C2B6]">
-                    Tenha em mãos o e-mail usado na compra ou o número do pagamento Asaas.
+                    Tenha em mãos o e-mail usado na compra ou o número do pagamento Mercado Pago.
                   </p>
                 </div>
                 <a
@@ -417,11 +417,11 @@ export const TrustPageScreen: React.FC<TrustPageScreenProps> = ({
 
               <div className="rounded-2xl border border-white/10 bg-[#13151C]/90 p-5 sm:p-6 space-y-2.5">
                 <h2 className="text-base sm:text-lg font-semibold text-[#F7F4EC]">
-                  04. Pagamentos seguros via Asaas e direitos LGPD
+                  04. Pagamentos seguros via Mercado Pago e direitos LGPD
                 </h2>
                 <p>
                   Dados financeiros de Pix, cartão ou boleto são processados em ambiente
-                  criptografado pelo Asaas. Você pode solicitar confirmação, correção ou exclusão
+                  criptografado pelo Mercado Pago. Você pode solicitar confirmação, correção ou exclusão
                   dos seus registros de contato e pedidos a qualquer momento escrevendo para{' '}
                   <a
                     href={`mailto:${trust.supportEmail}`}
@@ -449,7 +449,7 @@ export const TrustPageScreen: React.FC<TrustPageScreenProps> = ({
                 Suporte Oficial e WhatsApp
               </h1>
               <p className="text-sm sm:text-base text-[#D5D0C3] leading-relaxed max-w-2xl">
-                Ficou com dúvida após o pagamento Pix no Asaas, perdeu o Link Mágico ou precisa de
+                Ficou com dúvida após o pagamento Pix no Mercado Pago, perdeu o Link Mágico ou precisa de
                 ajuda para liberar o som no iPhone ou Android? Fale direto com nossa equipe.
               </p>
             </header>
@@ -466,7 +466,7 @@ export const TrustPageScreen: React.FC<TrustPageScreenProps> = ({
                   </h2>
                   <p className="text-sm text-[#C7C2B6] leading-relaxed">
                     {whatsappHref
-                      ? 'Envie seu e-mail de compra ou comprovante Pix/Asaas para reenvio imediato do Link Mágico ou solicitação de garantia.'
+                      ? 'Envie seu e-mail de compra ou comprovante Pix/Mercado Pago para reenvio imediato do Link Mágico ou solicitação de garantia.'
                       : 'Quando o número oficial de WhatsApp estiver ativo no ambiente de produção, o botão abaixo abre a conversa diretamente. Enquanto isso, nosso atendimento responde prioritariamente pelo e-mail oficial ao lado.'}
                   </p>
                 </div>
@@ -544,7 +544,7 @@ export const TrustPageScreen: React.FC<TrustPageScreenProps> = ({
                 <li>
                   <strong className="text-[#F7F4EC]">1. Paguei no Pix e não abriu automaticamente:</strong>{' '}
                   clique em &ldquo;Já paguei&rdquo; no modal de pagamento ou reabra o link recebido no
-                  seu e-mail. A confirmação do Asaas ocorre em poucos segundos.
+                  seu e-mail. A confirmação do Mercado Pago ocorre em poucos segundos.
                 </li>
                 <li>
                   <strong className="text-[#F7F4EC]">2. Sem som no iPhone (Safari):</strong>{' '}

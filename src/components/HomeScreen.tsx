@@ -225,7 +225,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-[#9CA3AF]">Planos mágicos</span>
                       <span className="font-medium text-[#F5D97E] tabular-nums">
-                        A partir de R$ 9,90
+                        A partir de R$ 4,90
                       </span>
                     </div>
                   </>
@@ -340,7 +340,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   </span>
                 </>
               )}
-              <span>Pagamento seguro via Pix e Cartão (Asaas)</span>
+              <span>Pagamento seguro via Pix e Cartão (Mercado Pago)</span>
               <span aria-hidden="true" className="text-[#D4AF37]">
                 ·
               </span>

@@ -18,7 +18,7 @@ import {
   ShoppingBag,
   Users,
 } from 'lucide-react';
-import {AdminOverviewResponse, AsaasBuyerDetail, AsaasBuyerSummary} from '../types';
+import {AdminOverviewResponse, BuyerDetail, BuyerSummary} from '../types';
 
 interface AdminScreenProps {
   initialToken?: string | null;
@@ -50,12 +50,12 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({initialToken, onBackHom
   );
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [activeTab, setActiveTab] = useState<'overview' | 'buyers'>('overview');
-  const [buyers, setBuyers] = useState<AsaasBuyerSummary[]>([]);
+  const [buyers, setBuyers] = useState<BuyerSummary[]>([]);
   const [buyersSource, setBuyersSource] = useState<'firestore' | 'memory' | null>(null);
   const [buyersLoading, setBuyersLoading] = useState(false);
   const [buyersError, setBuyersError] = useState<string | null>(null);
   const [expandedPaymentId, setExpandedPaymentId] = useState<string | null>(null);
-  const [buyerDetailsById, setBuyerDetailsById] = useState<Record<string, AsaasBuyerDetail>>({});
+  const [buyerDetailsById, setBuyerDetailsById] = useState<Record<string, BuyerDetail>>({});
   const [loadingDetailId, setLoadingDetailId] = useState<string | null>(null);
   const [detailErrorsById, setDetailErrorsById] = useState<Record<string, string>>({});
   const [isLoading, setIsLoading] = useState(Boolean(initialToken?.trim()));
@@ -76,7 +76,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({initialToken, onBackHom
       });
       const data = (await res.json()) as {
         source?: 'firestore' | 'memory';
-        buyers?: AsaasBuyerSummary[];
+        buyers?: BuyerSummary[];
         error?: string;
       };
       if (!res.ok) {
@@ -165,7 +165,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({initialToken, onBackHom
           'x-admin-token': activeToken,
         },
       });
-      const data = (await res.json()) as AsaasBuyerDetail & {error?: string};
+      const data = (await res.json()) as BuyerDetail & {error?: string};
       if (!res.ok) {
         throw new Error(data.error || `Erro HTTP ${res.status}`);
       }
@@ -539,12 +539,12 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({initialToken, onBackHom
                   className="text-lg font-semibold text-[#F5D97E]"
                   style={{fontFamily: 'var(--font-display)'}}
                 >
-                  Compradores Asaas ({buyers.length})
+                  Compradores Mercado Pago ({buyers.length})
                 </h2>
                 <p className="text-xs text-[#A8A396]">
                   Fonte:{' '}
                   {buyersSource === 'firestore'
-                    ? 'Firestore (asaas_buyers)'
+                    ? 'Firestore (mercadopago_buyers)'
                     : 'Cache em memória (configure FIREBASE_SERVICE_ACCOUNT_JSON para persistência permanente)'}
                 </p>
               </div>
@@ -593,7 +593,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({initialToken, onBackHom
                   ) : buyers.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-6 text-center text-xs text-[#8D887C]">
-                        Nenhum comprador registrado via Asaas até o momento.
+                        Nenhum comprador registrado via Mercado Pago até o momento.
                       </td>
                     </tr>
                   ) : (
@@ -654,7 +654,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({initialToken, onBackHom
                                 ) : detail ? (
                                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
                                     <div className="rounded-2xl border border-white/10 bg-[#13151C] p-3.5 space-y-1.5">
-                                      <h3 className="font-semibold text-[#F5D97E]">Pagamento Asaas</h3>
+                                      <h3 className="font-semibold text-[#F5D97E]">Pagamento Mercado Pago</h3>
                                       <p className="text-[#C7C2B6]">
                                         <span className="text-[#8D887C]">ID:</span>{' '}
                                         <span className="font-mono text-[#F7F4EC]">{detail.paymentId}</span>
@@ -781,14 +781,14 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({initialToken, onBackHom
               className="text-lg font-semibold text-[#F5D97E]"
               style={{fontFamily: 'var(--font-display)'}}
             >
-              1. Pagamentos (Asaas + Cache Local)
+              1. Pagamentos (Mercado Pago + Cache Local)
             </h2>
             <span className="text-xs text-[#A8A396]">
-              {overview.asaasConfigured
-                ? overview.asaasError
-                  ? `Asaas API aviso: ${overview.asaasError}`
-                  : 'Asaas API conectada'
-                : 'ASAAS_API_KEY não configurada (exibindo registros locais)'}
+              {overview.mercadoPagoConfigured
+                ? overview.mercadoPagoError
+                  ? `Mercado Pago API aviso: ${overview.mercadoPagoError}`
+                  : 'Mercado Pago API conectada'
+                : 'MERCADOPAGO_ACCESS_TOKEN não configurado (exibindo registros locais)'}
             </span>
           </div>
 

@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Chamada Mágica do Papai Noel",
-  "short_name": "Papai Noel",
-  "description": "Videochamada mágica e interativa com o Papai Noel, personalizada pelos pais.",
+  "name": "Noel Chama — Papai Noel",
+  "short_name": "Noel Chama",
+  "description": "Ligação de vídeo do Papai Noel personalizada pelo nome da criança, em português, sem baixar aplicativo. Pix ou cartão via Mercado Pago, a partir de R$ 4,90.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

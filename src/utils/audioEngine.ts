@@ -15,6 +15,9 @@ let latestDispatchSeq = 0;
 let activeEndPromise: Promise<void> | null = null;
 let activeEndResolver: (() => void) | null = null;
 
+// Timers das trocas de boca (talking/listening) agendadas pelo som real do AudioBuffer.
+let activeMouthTimers: number[] = [];
+
 const TRUE_PEAK_MINUS_1DBFS = Math.pow(10, -1 / 20); // ~0.89125 (-1 dBFS)
 let cachedSoftClipCurve: Float32Array<ArrayBuffer> | null = null;
 
@@ -114,6 +117,122 @@ function computeSpeechBandVolume(
   return count > 0 ? sum / count / 255 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// Boca guiada pelo SOM REAL (análise do AudioBuffer, não por polling de volume).
+// Antes de tocar, analisamos o RMS em janelas de 20ms e agendamos as trocas
+// talking/listening pelos tempos do próprio audioCtx (precisão de milissegundos):
+//   - abre a boca após 60ms acima do limiar;
+//   - fecha após 180ms de silêncio;
+//   - segura 150ms extras no final (a boca nunca fecha colada no último frame).
+// ---------------------------------------------------------------------------
+const MOUTH_WINDOW_MS = 20;
+const MOUTH_OPEN_MS = 60;
+const MOUTH_CLOSE_MS = 180;
+const MOUTH_TAIL_HOLD_MS = 150;
+const MOUTH_MIN_THRESHOLD = 0.008;
+const MOUTH_THRESHOLD_RATIO = 0.18;
+
+export interface MouthScheduleEntry {
+  atMs: number;
+  talking: boolean;
+}
+
+let santaMouthListener: ((talking: boolean) => void) | null = null;
+
+/**
+ * Registra o consumidor das trocas de boca (talking/listening) guiadas pelo som real.
+ * O VideoCallScreen chama isto uma vez; todo áudio tocado via AudioContext passa a
+ * dirigir a boca por este canal (em vez do polling de volume por AnalyserNode).
+ */
+export function setSantaMouthListener(listener: ((talking: boolean) => void) | null): void {
+  santaMouthListener = listener;
+}
+
+/**
+ * Analisa o AudioBuffer em janelas de 20ms (RMS por janela) e devolve a lista de
+ * transições talking/listening com tempos relativos ao início do áudio (ms).
+ */
+export function computeMouthSchedule(buffer: AudioBuffer): MouthScheduleEntry[] {
+  const sampleRate = buffer.sampleRate || 24000;
+  const windowSamples = Math.max(1, Math.round((MOUTH_WINDOW_MS / 1000) * sampleRate));
+  const totalWindows = Math.floor(buffer.length / windowSamples);
+  if (totalWindows < 1) return [];
+
+  const channelCount = Math.max(1, buffer.numberOfChannels);
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < channelCount; c++) {
+    channels.push(buffer.getChannelData(c));
+  }
+
+  const rms = new Float32Array(totalWindows);
+  let peak = 0;
+  for (let w = 0; w < totalWindows; w++) {
+    const start = w * windowSamples;
+    let sumSq = 0;
+    for (let i = 0; i < windowSamples; i++) {
+      let sample = 0;
+      for (let c = 0; c < channelCount; c++) {
+        sample += channels[c][start + i] || 0;
+      }
+      sample /= channelCount;
+      sumSq += sample * sample;
+    }
+    const value = Math.sqrt(sumSq / windowSamples);
+    rms[w] = value;
+    if (value > peak) peak = value;
+  }
+  if (peak <= 0) return [];
+
+  const threshold = Math.max(MOUTH_MIN_THRESHOLD, peak * MOUTH_THRESHOLD_RATIO);
+  const openWindows = Math.max(1, Math.round(MOUTH_OPEN_MS / MOUTH_WINDOW_MS));
+  const closeWindows = Math.max(1, Math.round(MOUTH_CLOSE_MS / MOUTH_WINDOW_MS));
+
+  const schedule: MouthScheduleEntry[] = [];
+  let talking = false;
+  let aboveRun = 0;
+  let belowRun = 0;
+  for (let w = 0; w < totalWindows; w++) {
+    const isSpeech = rms[w] >= threshold;
+    if (isSpeech) {
+      aboveRun += 1;
+      belowRun = 0;
+      if (!talking && aboveRun >= openWindows) {
+        talking = true;
+        // Abre a boca 60ms depois do início da fala (3ª janela consecutiva acima do limiar).
+        schedule.push({atMs: (w + 1) * MOUTH_WINDOW_MS, talking: true});
+      }
+    } else {
+      belowRun += 1;
+      aboveRun = 0;
+      if (talking && belowRun >= closeWindows) {
+        talking = false;
+        // Fecha 180ms depois do início do silêncio (9ª janela consecutiva abaixo do limiar).
+        schedule.push({atMs: (w + 1) * MOUTH_WINDOW_MS, talking: false});
+      }
+    }
+  }
+
+  // Hold de 150ms no final para a boca não fechar colada no último frame.
+  if (schedule.length > 0) {
+    const last = schedule[schedule.length - 1];
+    if (!last.talking) {
+      last.atMs += MOUTH_TAIL_HOLD_MS;
+    } else {
+      schedule.push({atMs: totalWindows * MOUTH_WINDOW_MS + MOUTH_TAIL_HOLD_MS, talking: false});
+    }
+  }
+
+  return schedule;
+}
+
+function clearMouthTimers(): void {
+  if (activeMouthTimers.length === 0) return;
+  for (const id of activeMouthTimers) {
+    window.clearTimeout(id);
+  }
+  activeMouthTimers = [];
+}
+
 /**
  * MUST be invoked synchronously inside the "Atender" button click handler.
  * Resumes the AudioContext and plays a 1-sample silent buffer to unlock
@@ -198,6 +317,8 @@ export function playMagicBellsSound(): void {
 export function stopCurrentSantaVoice(): void {
   activePlaybackGeneration += 1;
   activeQueueAbortGeneration += 1;
+
+  clearMouthTimers();
 
   if (activeFadeTimerId !== null) {
     window.clearInterval(activeFadeTimerId);
@@ -597,6 +718,7 @@ export async function playSantaAudio({
   onStart,
   onEnd,
   onAudioVolume,
+  onMouth,
   onError,
 }: {
   audioBase64: string | null;
@@ -609,6 +731,7 @@ export async function playSantaAudio({
   onStart?: (meta?: {durationMs?: number}) => void;
   onEnd?: () => void;
   onAudioVolume?: (volume: number) => void;
+  onMouth?: (talking: boolean) => void;
   onError?: (message: string) => void;
 }): Promise<PlaySantaAudioResult> {
   const myDispatchSeq = ++latestDispatchSeq;
@@ -687,6 +810,11 @@ export async function playSantaAudio({
 
           const source = ctx.createBufferSource();
           source.buffer = decoded;
+
+          // Boca guiada pelo som real (onMouth explícito ou listener global). Quando há
+          // um listener de boca, NÃO usamos o polling de volume por AnalyserNode.
+          const mouthListener = onMouth ?? santaMouthListener;
+          const useRealtimeVolume = Boolean(onAudioVolume) && !mouthListener;
 
           // (1) Corte subsônico limpo (highpass 80Hz)
           const highPassFilter = ctx.createBiquadFilter();
@@ -799,12 +927,32 @@ export async function playSantaAudio({
               Number.isFinite(decoded.duration) && decoded.duration > 0
                 ? Math.round(decoded.duration * 1000)
                 : undefined;
+            // ANTES de tocar: analisa o RMS do AudioBuffer (janelas de 20ms) e prepara o
+            // roteiro de boca. As trocas serão agendadas pelos tempos do próprio audioCtx.
+            const mouthSchedule = mouthListener ? computeMouthSchedule(decoded) : [];
             notifyStartOnce(durationMs ? {durationMs} : undefined);
             source.start(0);
+            const startCtxTime = ctx.currentTime;
+            // Agenda as trocas talking/listening pelo som REAL do AudioBuffer, usando os
+            // tempos do próprio audioCtx (startCtxTime + offset da transição).
+            if (mouthListener) {
+              clearMouthTimers();
+              for (const entry of mouthSchedule) {
+                const delayMs = Math.max(
+                  0,
+                  (startCtxTime + entry.atMs / 1000 - ctx.currentTime) * 1000
+                );
+                const timerId = window.setTimeout(() => {
+                  if (generationId !== activePlaybackGeneration) return;
+                  mouthListener(entry.talking);
+                }, delayMs);
+                activeMouthTimers.push(timerId);
+              }
+            }
             console.info(
               `[AudioEngine] Reproduzindo áudio neural via AudioContext DSP (HP 80Hz -> LS 190Hz/+3.5dB -> PK 3kHz/+2.5dB -> LP 15.5kHz -> Compressor -18dB/4:1 -> dryGain, duration=${decoded.duration.toFixed(2)}s).`
             );
-            if (onAudioVolume) {
+            if (useRealtimeVolume) {
               activeAnimFrameId = window.requestAnimationFrame(checkVolume);
             }
             return {playedSource: 'audiocontext', durationMs};

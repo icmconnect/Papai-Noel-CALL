@@ -12,7 +12,7 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     question: 'Qual a duração e o preço de cada plano?',
     answer:
-      'Temos 5 opções com pagamento via Pix, cartão ou boleto pelo Asaas: Áudio Mágico por R$ 4,90 (mensagem de voz por link, sem chamada de vídeo), Chamada Rápida por R$ 9,90 (cerca de 15s com nome e despedida), Chamada Especial por R$ 19,90 (cerca de 30s com elogio e conselho), Conversa Mágica por R$ 29,90 (cerca de 60s com diálogo ao vivo pelo microfone) e Passe Família Ilimitado por R$ 39,90 (cerca de 60s por chamada, ilimitadas até o Natal).',
+      'Temos 5 opções com pagamento via Pix ou cartão pelo Mercado Pago: Áudio Mágico por R$ 4,90 (mensagem de voz por link, sem chamada de vídeo), Chamada Rápida por R$ 9,90 (cerca de 15s com nome e despedida), Chamada Especial por R$ 19,90 (cerca de 30s com elogio e conselho), Conversa Mágica por R$ 29,90 (cerca de 60s com diálogo ao vivo pelo microfone) e Passe Família Ilimitado por R$ 39,90 (cerca de 60s por chamada, ilimitadas até o Natal).',
   },
   {
     question: 'Funciona no iPhone (Safari) e no Android (Chrome) sem baixar aplicativo?',

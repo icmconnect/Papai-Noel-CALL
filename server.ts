@@ -15,19 +15,47 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 const GEMINI_TEXT_MODEL = 'gemini-2.5-flash';
-const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
-const ACCEPTED_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
-const ACCEPTED_TTS_VOICES = ['Algenib', 'Gacrux', 'Charon', 'Alnilam'] as const;
+// TTS: ElevenLabs é o motor principal (substitui o Gemini TTS, que estourava 429 / 10 RPD).
+// O Gemini continua sendo usado apenas para geração de TEXTO e transcrição.
+const DEFAULT_ELEVENLABS_VOICE_ID = 'YEtVBnRIO6CEG5zOfpoy';
+const DEFAULT_ELEVENLABS_MODEL = 'eleven_v4';
+const DEFAULT_ELEVENLABS_FALLBACK_MODEL = 'eleven_flash_v2_5';
+const ACCEPTED_TTS_MODELS = [
+  'eleven_v4',
+  'eleven_flash_v2_5',
+  'eleven_turbo_v2_5',
+  'eleven_multilingual_v2',
+] as const;
+const ELEVENLABS_VOICE_ID_REGEX = /^[A-Za-z0-9]{15,32}$/;
+const ELEVENLABS_OUTPUT_FORMAT = 'pcm_24000';
 const TEXT_GENERATION_TIMEOUT_MS = 4500;
 const TRANSCRIPTION_TIMEOUT_MS = 4000;
 const TTS_GENERATION_TIMEOUT_MS = 14000;
+const TTS_FALLBACK_GENERATION_TIMEOUT_MS = 9000;
+// TTS do bridge (Ato 2): timeout curto de 4s com fallback IMEDIATO para
+// /audio/bank/ponte_generica.wav, para a conversa nunca travar esperando a ElevenLabs.
+const BRIDGE_TTS_TIMEOUT_MS = 4000;
 
 function resolveSantaTtsModel(requestedModel?: string): string {
-  const candidate = (requestedModel || process.env.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL).trim();
+  const candidate = (
+    requestedModel ||
+    process.env.ELEVENLABS_MODEL ||
+    DEFAULT_ELEVENLABS_MODEL
+  ).trim();
   if ((ACCEPTED_TTS_MODELS as readonly string[]).includes(candidate)) {
     return candidate;
   }
-  return DEFAULT_GEMINI_TTS_MODEL;
+  return DEFAULT_ELEVENLABS_MODEL;
+}
+
+function resolveSantaTtsFallbackModel(primaryModel: string): string | null {
+  const candidate = (
+    process.env.ELEVENLABS_FALLBACK_MODEL || DEFAULT_ELEVENLABS_FALLBACK_MODEL
+  ).trim();
+  if (candidate && candidate !== primaryModel && (ACCEPTED_TTS_MODELS as readonly string[]).includes(candidate)) {
+    return candidate;
+  }
+  return primaryModel === DEFAULT_ELEVENLABS_FALLBACK_MODEL ? null : DEFAULT_ELEVENLABS_FALLBACK_MODEL;
 }
 
 type PlanId = '15s' | '30s' | '60s' | 'familia' | 'audio';
@@ -175,7 +203,8 @@ const PLAN_CHAR_LIMITS: Record<
   {greeting: number; bridge: number; farewell: number; reply: number}
 > = {
   '15s': {greeting: 90, bridge: 0, farewell: 60, reply: 0},
-  '30s': {greeting: 110, bridge: 80, farewell: 70, reply: 0},
+  // bridge do 30s ampliado (80 -> 150) para caber ELOGIO + CONSELHO + pergunta do presente sem truncar
+  '30s': {greeting: 110, bridge: 150, farewell: 70, reply: 0},
   '60s': {greeting: 140, bridge: 100, farewell: 80, reply: 160},
   familia: {greeting: 140, bridge: 100, farewell: 80, reply: 160},
   audio: {greeting: 165, bridge: 0, farewell: 80, reply: 0},
@@ -194,9 +223,9 @@ const pendingPixPayments = new Map<
   }
 >();
 
-const ASAAS_BUYERS_COLLECTION = 'asaas_buyers';
+const MERCADOPAGO_BUYERS_COLLECTION = 'mercadopago_buyers';
 
-interface AsaasBuyerRecord {
+interface BuyerRecord {
   paymentId: string;
   planId: PlanId;
   status: string;
@@ -232,7 +261,7 @@ interface AsaasBuyerRecord {
   };
 }
 
-const asaasBuyersFallbackMap = new Map<string, AsaasBuyerRecord>();
+const buyersFallbackMap = new Map<string, BuyerRecord>();
 let firestoreDbInstance: Firestore | null = null;
 let firestoreInitAttempted = false;
 
@@ -285,16 +314,18 @@ function hashEntitlementToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-function isAsaasPaidStatus(raw?: string): boolean {
-  const normalized = (raw || '').trim().toUpperCase();
+function isGatewayPaidStatus(raw?: string): boolean {
+  const normalized = (raw || '').trim().toLowerCase();
   return (
-    normalized === 'PAYMENT_RECEIVED' ||
-    normalized === 'PAYMENT_CONFIRMED' ||
-    normalized === 'PAYMENT_RECEIVED_IN_CASH' ||
-    normalized === 'RECEIVED' ||
-    normalized === 'CONFIRMED' ||
-    normalized === 'RECEIVED_IN_CASH' ||
-    normalized === 'PAID'
+    normalized === 'approved' ||
+    normalized === 'paid' ||
+    normalized === 'received' ||
+    normalized === 'confirmed' ||
+    normalized === 'received_in_cash' ||
+    // Compatibilidade com pagamentos antigos ja persistidos no Firestore.
+    normalized === 'payment_received' ||
+    normalized === 'payment_confirmed' ||
+    normalized === 'payment_received_in_cash'
   );
 }
 
@@ -317,139 +348,139 @@ function validatePaymentAmount(
   };
 }
 
-async function fetchAsaasCustomer(
-  customerId: unknown,
-  apiKey: string
-): Promise<{name: string; phone: string; email: string; cpfCnpj?: string}> {
-  const id = typeof customerId === 'string' ? customerId.trim() : '';
-  if (!id || !apiKey || !/^[A-Za-z0-9_-]{3,80}$/.test(id)) {
-    return {name: '', phone: '', email: ''};
-  }
-
-  const abortCtrl = new AbortController();
-  const timeout = setTimeout(() => abortCtrl.abort(), 5000);
-  try {
-    const res = await fetch(`${getAsaasApiBaseUrl()}/customers/${encodeURIComponent(id)}`, {
-      method: 'GET',
-      headers: {
-        access_token: apiKey,
-        'User-Agent': 'aistudio-build',
-      },
-      signal: abortCtrl.signal,
-    });
-    if (!res.ok) {
-      return {name: '', phone: '', email: ''};
-    }
-    const customer = (await res.json()) as {
-      name?: unknown;
-      email?: unknown;
-      phone?: unknown;
-      mobilePhone?: unknown;
-      cpfCnpj?: unknown;
-    };
-    return {
-      name: typeof customer.name === 'string' ? customer.name.trim() : '',
-      phone:
-        typeof customer.mobilePhone === 'string' && customer.mobilePhone.trim()
-          ? customer.mobilePhone.trim()
-          : typeof customer.phone === 'string'
-            ? customer.phone.trim()
-            : '',
-      email: typeof customer.email === 'string' ? customer.email.trim().toLowerCase() : '',
-      ...(typeof customer.cpfCnpj === 'string' && customer.cpfCnpj.trim()
-        ? {cpfCnpj: customer.cpfCnpj.trim()}
-        : {}),
-    };
-  } catch {
-    return {name: '', phone: '', email: ''};
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function createOrFindAsaasCustomer(params: {
+type MercadoPagoPayerInfo = {
   name: string;
+  phone: string;
   email: string;
   cpfCnpj?: string;
-  apiKey: string;
-}): Promise<{id: string; error?: string}> {
-  const cleanName = params.name.trim();
-  const cleanEmail = params.email.trim().toLowerCase();
-  const cleanCpfCnpj = (params.cpfCnpj || '').replace(/\D/g, '');
+};
 
+interface MercadoPagoPayment {
+  id?: number | string;
+  status?: string;
+  status_detail?: string;
+  transaction_amount?: number;
+  description?: string;
+  external_reference?: string;
+  payment_method_id?: string;
+  date_approved?: string;
+  date_created?: string;
+  payer?: {
+    first_name?: string;
+    last_name?: string;
+    email?: string;
+    phone?: {area_code?: string; number?: string};
+    identification?: {type?: string; number?: string};
+  };
+  point_of_interaction?: {
+    transaction_data?: {
+      qr_code?: string;
+      qr_code_base64?: string;
+      ticket_url?: string;
+    };
+  };
+}
+
+function getMercadoPagoAccessToken(): string {
+  return (process.env.MERCADOPAGO_ACCESS_TOKEN || '').trim();
+}
+
+function buildMercadoPagoNotificationUrl(req: Request): string | null {
+  if (isLocalhostRequest(req)) return null;
+  const base = resolveOfficialDomainUrl(req).replace(/\/$/, '');
+  if (!/^https:\/\//i.test(base)) return null;
+  return `${base}/api/webhooks/mercadopago`;
+}
+
+function splitFullName(fullName: string): {firstName: string; lastName: string} {
+  const cleaned = fullName.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return {firstName: '', lastName: ''};
+  const parts = cleaned.split(' ');
+  if (parts.length === 1) return {firstName: parts[0], lastName: ''};
+  return {firstName: parts[0], lastName: parts.slice(1).join(' ')};
+}
+
+function extractMercadoPagoPayer(payer: unknown): MercadoPagoPayerInfo {
+  const p = (payer && typeof payer === 'object' ? payer : {}) as {
+    first_name?: unknown;
+    last_name?: unknown;
+    email?: unknown;
+    phone?: {area_code?: unknown; number?: unknown};
+    identification?: {number?: unknown};
+  };
+  const firstName = typeof p.first_name === 'string' ? p.first_name.trim() : '';
+  const lastName = typeof p.last_name === 'string' ? p.last_name.trim() : '';
+  const name = `${firstName} ${lastName}`.trim();
+  const areaCode = p.phone && typeof p.phone.area_code === 'string' ? p.phone.area_code.trim() : '';
+  const phoneNumber = p.phone && typeof p.phone.number === 'string' ? p.phone.number.trim() : '';
+  const cpfCnpj =
+    p.identification && typeof p.identification.number === 'string'
+      ? p.identification.number.replace(/\D/g, '')
+      : '';
+  return {
+    name,
+    phone: `${areaCode}${phoneNumber}`.trim(),
+    email: typeof p.email === 'string' ? p.email.trim().toLowerCase() : '',
+    ...(cpfCnpj ? {cpfCnpj} : {}),
+  };
+}
+
+function sanitizeMercadoPagoQrBase64(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return '';
+  const commaIdx = value.indexOf(',');
+  if (/^data:image\//i.test(value) && commaIdx >= 0) {
+    return value.slice(commaIdx + 1);
+  }
+  return value;
+}
+
+async function fetchMercadoPagoPayment(
+  paymentId: string,
+  accessToken: string,
+  timeoutMs = 8000
+): Promise<MercadoPagoPayment | null> {
+  const id = (paymentId || '').trim();
+  if (!id || !accessToken) return null;
   const abortCtrl = new AbortController();
-  const timeout = setTimeout(() => abortCtrl.abort(), 8000);
+  const timeout = setTimeout(() => abortCtrl.abort(), timeoutMs);
   try {
-    const searchRes = await fetch(
-      `${getAsaasApiBaseUrl()}/customers?email=${encodeURIComponent(cleanEmail)}&limit=1`,
+    const res = await fetch(
+      `${getMercadoPagoApiBaseUrl()}/v1/payments/${encodeURIComponent(id)}`,
       {
         method: 'GET',
         headers: {
-          access_token: params.apiKey,
-          'User-Agent': 'aistudio-build',
+          Authorization: `Bearer ${accessToken}`,
+          'User-Agent': 'noelchama-server',
         },
         signal: abortCtrl.signal,
       }
     );
-    if (searchRes.ok) {
-      const searchJson = (await searchRes.json().catch(() => ({}))) as {
-        data?: Array<{id?: string}>;
-      };
-      const existingId = searchJson.data?.[0]?.id;
-      if (existingId && typeof existingId === 'string') {
-        return {id: existingId};
-      }
-    }
-
-    const createRes = await fetch(`${getAsaasApiBaseUrl()}/customers`, {
-      method: 'POST',
-      headers: {
-        access_token: params.apiKey,
-        'Content-Type': 'application/json',
-        'User-Agent': 'aistudio-build',
-      },
-      body: JSON.stringify({
-        name: cleanName,
-        email: cleanEmail,
-        notificationDisabled: true,
-        ...(cleanCpfCnpj ? {cpfCnpj: cleanCpfCnpj} : {}),
-      }),
-      signal: abortCtrl.signal,
-    });
-    const createJson = (await createRes.json().catch(() => ({}))) as {
-      id?: string;
-      errors?: Array<{description?: string}>;
-    };
-    if (!createRes.ok || !createJson.id) {
-      return {
-        id: '',
-        error: createJson.errors?.[0]?.description || `HTTP ${createRes.status} ao criar cliente Asaas`,
-      };
-    }
-    return {id: createJson.id};
-  } catch (err) {
-    return {id: '', error: extractReadableError(err)};
+    if (!res.ok) return null;
+    return (await res.json()) as MercadoPagoPayment;
+  } catch {
+    return null;
   } finally {
     clearTimeout(timeout);
   }
 }
 
-async function getAsaasBuyerDoc(paymentId: string): Promise<AsaasBuyerRecord | null> {
+async function getBuyerDoc(paymentId: string): Promise<BuyerRecord | null> {
   const db = getFirestoreDb();
   if (db) {
     try {
-      const snap = await db.collection(ASAAS_BUYERS_COLLECTION).doc(paymentId).get();
+      const snap = await db.collection(MERCADOPAGO_BUYERS_COLLECTION).doc(paymentId).get();
       if (snap.exists) {
-        return snap.data() as AsaasBuyerRecord;
+        return snap.data() as BuyerRecord;
       }
     } catch (err) {
-      console.warn('Firestore read failed for asaas_buyers:', extractReadableError(err));
+      console.warn('Firestore read failed for mercadopago_buyers:', extractReadableError(err));
     }
   }
-  return asaasBuyersFallbackMap.get(paymentId) || null;
+  return buyersFallbackMap.get(paymentId) || null;
 }
 
-async function persistAsaasBuyerRecord(params: {
+async function persistBuyerRecord(params: {
   paymentId: string;
   planId: PlanId;
   status: string;
@@ -461,11 +492,11 @@ async function persistAsaasBuyerRecord(params: {
   token: string;
   expiresAtMs: number;
   paidAt?: string;
-}): Promise<{doc: AsaasBuyerRecord; alreadyTerminal: boolean}> {
+}): Promise<{doc: BuyerRecord; alreadyTerminal: boolean}> {
   const nowIso = new Date().toISOString();
-  const existing = await getAsaasBuyerDoc(params.paymentId);
+  const existing = await getBuyerDoc(params.paymentId);
   const existingIsTerminal = Boolean(
-    existing && isAsaasPaidStatus(existing.status) && existing.callGrant?.tokenHash
+    existing && isGatewayPaidStatus(existing.status) && existing.callGrant?.tokenHash
   );
 
   if (existing && existingIsTerminal) {
@@ -477,7 +508,7 @@ async function persistAsaasBuyerRecord(params: {
         ? {cpfCnpj: existing.buyer?.cpfCnpj || params.buyer.cpfCnpj}
         : {}),
     };
-    const mergedDoc: AsaasBuyerRecord = {
+    const mergedDoc: BuyerRecord = {
       ...existing,
       buyer: enrichedBuyer,
       billingType: existing.billingType || params.billingType,
@@ -488,19 +519,19 @@ async function persistAsaasBuyerRecord(params: {
         updatedAt: nowIso,
       },
     };
-    asaasBuyersFallbackMap.set(params.paymentId, mergedDoc);
+    buyersFallbackMap.set(params.paymentId, mergedDoc);
     const db = getFirestoreDb();
     if (db) {
       try {
-        await db.collection(ASAAS_BUYERS_COLLECTION).doc(params.paymentId).set(mergedDoc, {merge: true});
+        await db.collection(MERCADOPAGO_BUYERS_COLLECTION).doc(params.paymentId).set(mergedDoc, {merge: true});
       } catch (err) {
-        console.warn('Firestore merge failed for terminal asaas_buyer:', extractReadableError(err));
+        console.warn('Firestore merge failed for terminal mercadopago_buyer:', extractReadableError(err));
       }
     }
     return {doc: mergedDoc, alreadyTerminal: true};
   }
 
-  const record: AsaasBuyerRecord = {
+  const record: BuyerRecord = {
     paymentId: params.paymentId,
     planId: params.planId,
     status: params.status,
@@ -528,13 +559,13 @@ async function persistAsaasBuyerRecord(params: {
     },
   };
 
-  asaasBuyersFallbackMap.set(params.paymentId, record);
+  buyersFallbackMap.set(params.paymentId, record);
   const db = getFirestoreDb();
   if (db) {
     try {
-      await db.collection(ASAAS_BUYERS_COLLECTION).doc(params.paymentId).set(record, {merge: true});
+      await db.collection(MERCADOPAGO_BUYERS_COLLECTION).doc(params.paymentId).set(record, {merge: true});
     } catch (err) {
-      console.warn('Firestore write failed for asaas_buyers:', extractReadableError(err));
+      console.warn('Firestore write failed for mercadopago_buyers:', extractReadableError(err));
     }
   }
   return {doc: record, alreadyTerminal: false};
@@ -569,7 +600,7 @@ async function recordChildSubmissionForPayment(
     submittedAt: nowIso,
   };
 
-  const memExisting = asaasBuyersFallbackMap.get(paymentId);
+  const memExisting = buyersFallbackMap.get(paymentId);
   if (memExisting) {
     memExisting.childSubmission = childSubmission;
     memExisting.callGrant = {
@@ -586,7 +617,7 @@ async function recordChildSubmissionForPayment(
   const db = getFirestoreDb();
   if (db) {
     try {
-      const docRef = db.collection(ASAAS_BUYERS_COLLECTION).doc(paymentId);
+      const docRef = db.collection(MERCADOPAGO_BUYERS_COLLECTION).doc(paymentId);
       const snap = await docRef.get();
       if (snap.exists) {
         await docRef.set(
@@ -609,19 +640,15 @@ async function recordChildSubmissionForPayment(
   }
 }
 
-function getAsaasApiBaseUrl(): string {
-  const custom = (process.env.ASAAS_API_URL || '').trim().replace(/\/$/, '');
+function getMercadoPagoApiBaseUrl(): string {
+  const custom = (process.env.MERCADOPAGO_API_URL || '').trim().replace(/\/$/, '');
   if (custom && /^https?:\/\//i.test(custom)) {
     return custom;
   }
-  const envMode = (process.env.ASAAS_ENV || '').trim().toLowerCase();
-  if (envMode === 'sandbox') {
-    return 'https://api-sandbox.asaas.com/v3';
-  }
-  return 'https://api.asaas.com/v3';
+  return 'https://api.mercadopago.com';
 }
 
-function getAsaasPlanLinks(): Record<PlanId, string | null> {
+function getMercadoPagoPlanLinks(): Record<PlanId, string | null> {
   const sanitize = (raw?: string): string | null => {
     const val = (raw || '').trim();
     if (!val) return null;
@@ -633,11 +660,11 @@ function getAsaasPlanLinks(): Record<PlanId, string | null> {
     }
   };
   return {
-    '15s': sanitize(process.env.ASAAS_LINK_15S),
-    '30s': sanitize(process.env.ASAAS_LINK_30S),
-    '60s': sanitize(process.env.ASAAS_LINK_60S),
-    familia: sanitize(process.env.ASAAS_LINK_FAMILIA),
-    audio: sanitize(process.env.ASAAS_LINK_AUDIO),
+    '15s': sanitize(process.env.MERCADOPAGO_LINK_15S),
+    '30s': sanitize(process.env.MERCADOPAGO_LINK_30S),
+    '60s': sanitize(process.env.MERCADOPAGO_LINK_60S),
+    familia: sanitize(process.env.MERCADOPAGO_LINK_FAMILIA),
+    audio: sanitize(process.env.MERCADOPAGO_LINK_AUDIO),
   };
 }
 
@@ -961,7 +988,7 @@ const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 let ttsCallsDateKey = new Date().toLocaleDateString('en-CA', {timeZone: 'America/Sao_Paulo'});
 let ttsCallsTodayCount = 0;
 let ttsDailyLimitAlertSentDate: string | null = null;
-const TTS_DAILY_ALERT_THRESHOLD = 80;
+const TTS_DAILY_ALERT_THRESHOLD = 800;
 
 function refreshTtsDailyCounterDate(): string {
   const today = new Date().toLocaleDateString('en-CA', {timeZone: 'America/Sao_Paulo'});
@@ -980,15 +1007,15 @@ function incrementTtsCallsToday(modelUsed: string, voiceName: string): number {
     ttsDailyLimitAlertSentDate = today;
     void sendOperationalAlertViaResend(
       'tts-daily-80',
-      `Alerta de cota diária: ${ttsCallsTodayCount}/100 chamadas TTS hoje`,
-      `Data (America/Sao_Paulo): ${today}\nChamadas TTS ao vivo hoje: ${ttsCallsTodayCount}\nÚltimo modelo/voz: ${modelUsed} / ${voiceName}\nAproximação do teto Tier 1 de 100 RPD.`
+      `Alerta de consumo: ${ttsCallsTodayCount} chamadas TTS (ElevenLabs) hoje`,
+      `Data (America/Sao_Paulo): ${today}\nChamadas TTS ao vivo hoje: ${ttsCallsTodayCount}\nÚltimo modelo/voz: ${modelUsed} / ${voiceName}\nVerifique os créditos de caracteres da ElevenLabs.`
     );
   }
   return ttsCallsTodayCount;
 }
 
 async function sendOperationalAlertViaResend(
-  category: 'tts-429' | 'tts-daily-80' | 'asaas-webhook' | 'pix-create',
+  category: 'tts-429' | 'tts-daily-80' | 'mercadopago-webhook' | 'pix-create',
   subject: string,
   details: string
 ): Promise<void> {
@@ -1035,25 +1062,28 @@ async function sendOperationalAlertViaResend(
 
 let roundRobinKeyIndex = 0;
 
-const VOICE_DESIGN_ID_REGEX = /^voice_[A-Za-z0-9_-]+$/;
-
 function isValidSantaTtsVoice(candidate: string): boolean {
-  return (
-    (ACCEPTED_TTS_VOICES as readonly string[]).includes(candidate) ||
-    VOICE_DESIGN_ID_REGEX.test(candidate)
-  );
+  return ELEVENLABS_VOICE_ID_REGEX.test(candidate);
 }
 
+/**
+ * Resolve o voice_id da ElevenLabs. Qualquer valor inválido (ex.: nomes antigos do Gemini
+ * como "Algenib" vindos do DebugPanel) é ignorado e a voz oficial do Papai Noel é usada.
+ */
 function resolveSantaTtsVoice(requestedVoice?: string): string {
   const requested = (requestedVoice || '').trim();
   if (requested && isValidSantaTtsVoice(requested)) {
     return requested;
   }
-  const envVoice = (process.env.GEMINI_TTS_VOICE || '').trim();
+  const envVoice = (process.env.ELEVENLABS_VOICE_ID || '').trim();
   if (envVoice && isValidSantaTtsVoice(envVoice)) {
     return envVoice;
   }
-  return 'Algenib';
+  return DEFAULT_ELEVENLABS_VOICE_ID;
+}
+
+function getElevenLabsApiKey(): string {
+  return (process.env.ELEVENLABS_API_KEY || '').trim();
 }
 
 const TOP_BOY_NAMES = [
@@ -1411,12 +1441,91 @@ function lookupFarewellDiskFallback(farewellType: FarewellType): {
   audioMimeType: string;
   filePath: string;
 } | null {
+  // despedida_<tipo> é o alvo principal; despedida_generica é opcional (pode não existir) e,
+  // em último caso, qualquer outra despedida do banco é preferível a uma chamada muda.
+  const otherTypes = FAREWELL_TYPES_ORDER.filter((t) => t !== farewellType);
   return lookupDiskFallbackFile([
     {filename: `despedida_${farewellType}.wav`, mimeType: 'audio/wav'},
     {filename: `despedida_${farewellType}.mp3`, mimeType: 'audio/mpeg'},
     {filename: 'despedida_generica.wav', mimeType: 'audio/wav'},
     {filename: 'despedida_generica.mp3', mimeType: 'audio/mpeg'},
+    ...otherTypes.flatMap((t) => [
+      {filename: `despedida_${t}.wav`, mimeType: 'audio/wav'},
+      {filename: `despedida_${t}.mp3`, mimeType: 'audio/mpeg'},
+    ]),
   ]);
+}
+
+/**
+ * Salva em public/audio/bank/ o ola_<slug>.wav sintetizado ao vivo para um nome novo, para que
+ * as próximas chamadas (callCount === 1) saiam do disco sem custo de TTS. Só roda localmente
+ * (na Vercel o disco é efêmero/somente leitura) e nunca sobrescreve um arquivo válido existente.
+ */
+function saveGeneratedGreetingToBank(childName: string, audioBase64: string): boolean {
+  if (process.env.VERCEL === '1') return false;
+  const slug = normalizeAudioBankSlug(childName);
+  if (!slug || slug.length > 40) return false;
+  try {
+    const bankDir = getAudioBankDirectory();
+    fs.mkdirSync(bankDir, {recursive: true});
+    const targetPath = path.resolve(bankDir, `ola_${slug}.wav`);
+    if (!targetPath.startsWith(bankDir + path.sep)) return false;
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 500) return false;
+    const normalized = normalizeWavPeakBuffer(Buffer.from(audioBase64, 'base64'), 0.89);
+    if (normalized.length < 500) return false;
+    fs.writeFileSync(targetPath, normalized);
+    console.info(`[Audio Bank] Novo nome salvo automaticamente: /audio/bank/ola_${slug}.wav`);
+    return true;
+  } catch (err) {
+    console.warn('[Audio Bank] Falha ao salvar novo nome no banco:', extractReadableError(err));
+    return false;
+  }
+}
+
+/**
+ * Cache em disco dos áudios de bridge (Ato 2) gerados por TTS, indexados por hash do
+ * texto. Fica em public/audio/cache/ (gitignored) e economiza créditos em chamadas
+ * repetidas (mesmo elogio/conselho). Na Vercel o disco é efêmero/somente leitura.
+ */
+function getBridgeCacheDirectory(): string {
+  return path.resolve(__dirname, 'public', 'audio', 'cache');
+}
+
+function hashBridgeText(text: string): string {
+  return crypto.createHash('sha1').update(text.trim()).digest('hex').slice(0, 24);
+}
+
+function readBridgeDiskCache(hash: string): {audioBase64: string; audioMimeType: string} | null {
+  if (!hash) return null;
+  try {
+    const cacheDir = getBridgeCacheDirectory();
+    const fullPath = path.resolve(cacheDir, `bridge_${hash}.wav`);
+    if (!fullPath.startsWith(cacheDir + path.sep)) return null;
+    if (!fs.existsSync(fullPath)) return null;
+    const buf = fs.readFileSync(fullPath);
+    if (buf.length < 500) return null;
+    return {audioBase64: buf.toString('base64'), audioMimeType: 'audio/wav'};
+  } catch {
+    return null;
+  }
+}
+
+function writeBridgeDiskCache(hash: string, audioBase64: string): boolean {
+  if (process.env.VERCEL === '1' || !hash) return false;
+  try {
+    const normalized = normalizeWavPeakBuffer(Buffer.from(audioBase64, 'base64'), 0.89);
+    if (normalized.length < 500) return false;
+    const cacheDir = getBridgeCacheDirectory();
+    fs.mkdirSync(cacheDir, {recursive: true});
+    const fullPath = path.resolve(cacheDir, `bridge_${hash}.wav`);
+    if (!fullPath.startsWith(cacheDir + path.sep)) return false;
+    fs.writeFileSync(fullPath, normalized);
+    console.info(`[Bridge Cache] Áudio do bridge salvo em /audio/cache/bridge_${hash}.wav`);
+    return true;
+  } catch (err) {
+    console.warn('[Bridge Cache] Falha ao salvar cache em disco:', extractReadableError(err));
+    return false;
+  }
 }
 
 let replyFallbackRotationCounter = 0;
@@ -2007,332 +2116,208 @@ function normalizeWavPeakBuffer(wavBuffer: Buffer, targetPeak = 0.89): Buffer {
   return out;
 }
 
-const SANTA_STYLE =
-  'Caloroso e acolhedor, ritmo lento e sem pressa, sorriso audível, ternura de avô, respiração calma.';
-
-async function synthesizeSantaVoiceViaRestV1Beta(params: {
-  apiKey: string;
-  ttsModel: string;
-  voiceName: string;
-  directedText: string;
-  style: string;
-  includeSpeechMetadata: boolean;
-  signal: AbortSignal;
-}): Promise<{
-  rawData: string;
-  rawMime: string | null;
-  finishReason: string | null;
-  partsCount: number;
-}> {
-  const cloudflareGatewayUrl = (process.env.CLOUDFLARE_GATEWAY_URL || '').trim().replace(/\/$/, '');
-  const baseUrl = cloudflareGatewayUrl || 'https://generativelanguage.googleapis.com';
-  const endpoint = `${baseUrl}/v1beta/models/${encodeURIComponent(params.ttsModel)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
-
-  const partPayload: Record<string, unknown> = {text: params.directedText};
-  if (params.includeSpeechMetadata) {
-    partPayload.speech_metadata = {style: params.style};
+class ElevenLabsHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ElevenLabsHttpError';
+    this.status = status;
   }
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': 'aistudio-build',
-    },
-    signal: params.signal,
-    body: JSON.stringify({
-      contents: [
-        {
-          role: 'user',
-          parts: [partPayload],
-        },
-      ],
-      generationConfig: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: params.voiceName,
-            },
-          },
-        },
-      },
-    }),
-  });
-
-  const json = (await res.json().catch(() => ({}))) as {
-    error?: {code?: number; message?: string; status?: string};
-    candidates?: Array<{
-      finishReason?: string;
-      content?: {parts?: Array<{inlineData?: {data?: string; mimeType?: string}}>};
-    }>;
-  };
-
-  if (!res.ok) {
-    throw new Error(JSON.stringify({error: json.error || {code: res.status, message: res.statusText}}));
-  }
-
-  const cand = json.candidates?.[0];
-  const respParts = cand?.content?.parts || [];
-  const audioPart = respParts.find((p) => Boolean(p.inlineData?.data));
-  const data = audioPart?.inlineData?.data;
-  const mime = audioPart?.inlineData?.mimeType || null;
-
-  if (!data) {
-    throw new Error(
-      `UNAVAILABLE: Resposta de áudio vazia do Gemini TTS REST (finishReason=${cand?.finishReason || 'unknown'}).`
-    );
-  }
-
-  return {
-    rawData: data,
-    rawMime: mime,
-    finishReason: cand?.finishReason || null,
-    partsCount: respParts.length,
-  };
 }
 
 /**
- * Gemini native neural TTS via @google/genai (gemini-3.8-flash-tts / gemini-3.8-flash-lite-tts)
- * sending sanitized Brazilian Santa script with <chuckle> tag and speechMetadata.style per part.
+ * Chamada única à API REST da ElevenLabs (text-to-speech) retornando PCM 16-bit LE 24 kHz cru.
+ * Erros HTTP viram ElevenLabsHttpError (com `status`) para permitir retry/fallback de modelo.
+ */
+async function requestElevenLabsSpeech(params: {
+  apiKey: string;
+  voiceId: string;
+  modelId: string;
+  text: string;
+  signal: AbortSignal;
+}): Promise<Buffer> {
+  const endpoint = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(params.voiceId)}?output_format=${ELEVENLABS_OUTPUT_FORMAT}`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'xi-api-key': params.apiKey,
+      'Content-Type': 'application/json',
+      Accept: 'application/octet-stream',
+    },
+    signal: params.signal,
+    body: JSON.stringify({
+      text: params.text,
+      model_id: params.modelId,
+    }),
+  });
+
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const raw = await res.text();
+      const parsed = JSON.parse(raw) as {detail?: {message?: string; status?: string} | string};
+      if (typeof parsed.detail === 'string') {
+        detail = parsed.detail;
+      } else if (parsed.detail?.message) {
+        detail = `${parsed.detail.status ? `${parsed.detail.status}: ` : ''}${parsed.detail.message}`;
+      } else if (raw) {
+        detail = raw.slice(0, 300);
+      }
+    } catch {
+      // Corpo não-JSON: mantém statusText
+    }
+    throw new ElevenLabsHttpError(res.status, `ElevenLabs HTTP ${res.status}: ${detail}`);
+  }
+
+  const pcm = Buffer.from(await res.arrayBuffer());
+  if (pcm.length < 200) {
+    throw new Error(`UNAVAILABLE: Resposta de áudio vazia da ElevenLabs (${pcm.length} bytes).`);
+  }
+  return pcm;
+}
+
+/**
+ * TTS principal do Papai Noel via ElevenLabs (voz oficial ELEVENLABS_VOICE_ID).
+ * Ordem: modelo principal (ELEVENLABS_MODEL, padrão eleven_v4) -> fallback (eleven_flash_v2_5).
+ * Retorna WAV PCM 16-bit 24 kHz já normalizado para pico 0.89 (≈ -1 dBFS).
+ * A assinatura é mantida para preservar todos os pontos de chamada existentes.
  */
 async function synthesizeSantaVoice(
   text: string,
   requestedVoice?: string,
   requestedModel?: string,
   externalSignal?: AbortSignal,
-  keyOffset = 0
+  _keyOffset = 0
 ): Promise<{
   audioBase64: string | null;
   audioMimeType: string | null;
   useBrowserFallback: boolean;
   voiceUsed: string;
   modelUsed: string;
-  voiceSource: 'gemini-tts' | 'browser';
+  voiceSource: 'elevenlabs' | 'browser';
   ttsError?: string;
   unsupportedFieldError?: string;
 }> {
-  const voiceName = resolveSantaTtsVoice(requestedVoice);
-  const ttsModel = resolveSantaTtsModel(requestedModel);
+  const voiceId = resolveSantaTtsVoice(requestedVoice);
+  const primaryModel = resolveSantaTtsModel(requestedModel);
+  const fallbackModel = resolveSantaTtsFallbackModel(primaryModel);
   const spokenText =
     prepareSantaSpeechScript(text, 180) || 'Olá, meu bem! Que alegria enorme falar com você!';
-  const directedText = `<chuckle> ${spokenText}`;
 
-  try {
-    if (externalSignal?.aborted) {
-      return {
-        audioBase64: null,
-        audioMimeType: null,
-        useBrowserFallback: true,
-        voiceUsed: voiceName,
-        modelUsed: ttsModel,
-        voiceSource: 'browser',
-        ttsError: 'ABORTED: Requisição cancelada pelo cliente.',
-      };
-    }
+  const failure = (modelUsed: string, ttsError: string) => ({
+    audioBase64: null,
+    audioMimeType: null,
+    useBrowserFallback: true,
+    voiceUsed: voiceId,
+    modelUsed,
+    voiceSource: 'browser' as const,
+    ttsError,
+  });
+  const abortedMsg = 'ABORTED: Requisição cancelada pelo cliente.';
 
-    if (getConfiguredApiKeys().length === 0) {
-      console.warn('[Gemini TTS] GEMINI_API_KEY não configurada no servidor.');
-      return {
-        audioBase64: null,
-        audioMimeType: null,
-        useBrowserFallback: true,
-        voiceUsed: voiceName,
-        modelUsed: ttsModel,
-        voiceSource: 'browser',
-        ttsError: 'GEMINI_API_KEY não configurada no servidor.',
-      };
-    }
+  if (externalSignal?.aborted) {
+    return failure(primaryModel, abortedMsg);
+  }
 
-    console.info(
-      `[Gemini TTS] Chamando modelo=${ttsModel} (v1beta), voice=${voiceName}, textoLen=${directedText.length}, styleLen=${SANTA_STYLE.length}`
-    );
+  const apiKey = getElevenLabsApiKey();
+  if (!apiKey) {
+    console.warn('[ElevenLabs TTS] ELEVENLABS_API_KEY não configurada no servidor.');
+    return failure(primaryModel, 'ELEVENLABS_API_KEY não configurada no servidor.');
+  }
 
-    let unsupportedFieldError: string | undefined;
+  const modelsToTry = [primaryModel, ...(fallbackModel ? [fallbackModel] : [])];
+  let lastError: unknown = null;
+  let lastModel = primaryModel;
+  let stopAllModels = false;
 
-    const {rawData, rawMime, finishReason, partsCount} = await withKeyRotationRetry(
-      async (apiKey) => {
-        if (externalSignal?.aborted) {
-          throw new Error('ABORTED: Requisição cancelada pelo cliente.');
-        }
+  for (let modelIdx = 0; modelIdx < modelsToTry.length && !stopAllModels; modelIdx += 1) {
+    const modelId = modelsToTry[modelIdx];
+    lastModel = modelId;
+    const timeoutMs =
+      modelIdx === 0 ? TTS_GENERATION_TIMEOUT_MS : TTS_FALLBACK_GENERATION_TIMEOUT_MS;
 
-        incrementTtsCallsToday(ttsModel, voiceName);
+    // 1 retry rápido no mesmo modelo apenas para 429 (concorrência) / 5xx / rede
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (externalSignal?.aborted) {
+        return failure(modelId, abortedMsg);
+      }
 
-        const controller = new AbortController();
-        const unlinkSdkAbort = linkAbortSignal(externalSignal, controller);
-        const ai = createAiClient(apiKey, 'v1beta');
+      incrementTtsCallsToday(modelId, voiceId);
+      console.info(
+        `[ElevenLabs TTS] modelo=${modelId}, voice=${voiceId}, tentativa=${attempt + 1}, textoLen=${spokenText.length}`
+      );
 
-        try {
-          const response = await withTimeoutRace(
-            ai.models.generateContent({
-              model: ttsModel,
-              contents: [
-                {
-                  role: 'user',
-                  parts: [{text: directedText, speechMetadata: {style: SANTA_STYLE}}],
-                },
-              ],
-              config: {
-                abortSignal: controller.signal,
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: {
-                      voiceName,
-                    },
-                  },
-                },
-              },
-            }),
-            TTS_GENERATION_TIMEOUT_MS,
-            'synthesizeSantaVoice',
-            () => controller.abort()
-          );
-
-          const cand = response.candidates?.[0];
-          const respParts = cand?.content?.parts || [];
-          const audioPart = respParts.find((p) => Boolean(p.inlineData?.data));
-          const data = audioPart?.inlineData?.data;
-          const mime = audioPart?.inlineData?.mimeType || null;
-
-          if (!data) {
-            throw new Error(
-              `UNAVAILABLE: Resposta de áudio vazia do Gemini TTS (finishReason=${cand?.finishReason || 'unknown'}).`
-            );
-          }
-
-          return {
-            rawData: data,
-            rawMime: mime,
-            finishReason: cand?.finishReason || null,
-            partsCount: respParts.length,
-          };
-        } catch (sdkErr) {
-          if (externalSignal?.aborted || isAbortError(sdkErr)) {
-            throw sdkErr;
-          }
-
-          const sdkMsg = sdkErr instanceof Error ? sdkErr.message : String(sdkErr);
-          const isSpeechMetaRejected =
-            /speechMetadata|speech_metadata|Unknown name|Invalid JSON payload/i.test(sdkMsg);
-
-          if (!isSpeechMetaRejected) {
-            throw sdkErr;
-          }
-
-          console.warn(
-            `[Gemini TTS] SDK rejeitou speechMetadata (${sdkMsg}). Tentando REST v1beta com speech_metadata...`
-          );
-
-          const restController = new AbortController();
-          const unlinkRestAbort = linkAbortSignal(externalSignal, restController);
-          try {
-            return await withTimeoutRace(
-              synthesizeSantaVoiceViaRestV1Beta({
-                apiKey,
-                ttsModel,
-                voiceName,
-                directedText,
-                style: SANTA_STYLE,
-                includeSpeechMetadata: true,
-                signal: restController.signal,
-              }),
-              TTS_GENERATION_TIMEOUT_MS,
-              'synthesizeSantaVoiceREST',
-              () => restController.abort()
-            );
-          } catch (restErr) {
-            if (externalSignal?.aborted || isAbortError(restErr)) {
-              throw restErr;
-            }
-
-            const restMsg = restErr instanceof Error ? restErr.message : String(restErr);
-            unsupportedFieldError = restMsg;
-            console.error(
-              `[Gemini TTS] REST v1beta também rejeitou speech_metadata. Erro literal: ${restMsg}`
-            );
-
-            // Fallback final sem speech_metadata mantendo a tag <chuckle> no texto para não quebrar a chamada
-            const plainController = new AbortController();
-            const unlinkPlainAbort = linkAbortSignal(externalSignal, plainController);
-            try {
-              return await withTimeoutRace(
-                synthesizeSantaVoiceViaRestV1Beta({
-                  apiKey,
-                  ttsModel,
-                  voiceName,
-                  directedText,
-                  style: SANTA_STYLE,
-                  includeSpeechMetadata: false,
-                  signal: plainController.signal,
-                }),
-                TTS_GENERATION_TIMEOUT_MS,
-                'synthesizeSantaVoiceRESTPlain',
-                () => plainController.abort()
-              );
-            } finally {
-              unlinkPlainAbort();
-            }
-          } finally {
-            unlinkRestAbort();
-          }
-        } finally {
-          unlinkSdkAbort();
-        }
-      },
-      2,
-      1200,
-      externalSignal,
-      keyOffset
-    );
-
-    console.info('[Gemini TTS] Resposta recebida:', {
-      model: ttsModel,
-      finishReason,
-      partsCount,
-      hasInlineData: Boolean(rawData),
-      receivedMimeType: rawMime,
-      rawBase64Length: rawData.length,
-      ...(unsupportedFieldError ? {unsupportedFieldError} : {}),
-    });
-
-    if (!rawMime) {
-      console.warn('[Gemini TTS] inlineData veio sem mimeType explícito; assumindo audio/L16;rate=24000.');
-    }
-    const playable = ensurePlayableAudio(rawData, rawMime || 'audio/L16;rate=24000');
-    return {
-      audioBase64: playable.audioBase64,
-      audioMimeType: playable.audioMimeType,
-      useBrowserFallback: false,
-      voiceUsed: voiceName,
-      modelUsed: ttsModel,
-      voiceSource: 'gemini-tts',
-      ...(unsupportedFieldError ? {unsupportedFieldError} : {}),
-    };
-  } catch (err) {
-    const message = extractReadableError(err);
-    if (externalSignal?.aborted || isAbortError(err)) {
-      console.info(`[Gemini TTS] Síntese abortada após desconexão do cliente (${ttsModel}).`);
-    } else {
-      console.error(`[Gemini TTS] Erro (${ttsModel} / ${voiceName}):`, message);
-      if (isRateLimitError(err) || /429|RESOURCE_EXHAUSTED|limite/i.test(message)) {
-        void sendOperationalAlertViaResend(
-          'tts-429',
-          'Limite 429 / RESOURCE_EXHAUSTED no Gemini TTS',
-          `Modelo: ${ttsModel}\nVoz: ${voiceName}\nErro: ${message}`
+      const controller = new AbortController();
+      const unlinkAbort = linkAbortSignal(externalSignal, controller);
+      try {
+        const pcm = await withTimeoutRace(
+          requestElevenLabsSpeech({
+            apiKey,
+            voiceId,
+            modelId,
+            text: spokenText,
+            signal: controller.signal,
+          }),
+          timeoutMs,
+          'synthesizeSantaVoice(ElevenLabs)',
+          () => controller.abort()
         );
+
+        const playable = ensurePlayableAudio(pcm.toString('base64'), 'audio/L16;rate=24000');
+        const normalized = normalizeWavPeakBuffer(
+          Buffer.from(playable.audioBase64, 'base64'),
+          0.89
+        );
+        console.info(
+          `[ElevenLabs TTS] OK modelo=${modelId} (${normalized.length} bytes WAV normalizado 0.89).`
+        );
+        return {
+          audioBase64: normalized.toString('base64'),
+          audioMimeType: 'audio/wav',
+          useBrowserFallback: false,
+          voiceUsed: voiceId,
+          modelUsed: modelId,
+          voiceSource: 'elevenlabs',
+        };
+      } catch (err) {
+        if (externalSignal?.aborted) {
+          console.info(`[ElevenLabs TTS] Síntese abortada após desconexão do cliente (${modelId}).`);
+          return failure(modelId, abortedMsg);
+        }
+        lastError = err;
+        const status = err instanceof ElevenLabsHttpError ? err.status : 0;
+        console.error(`[ElevenLabs TTS] Erro (${modelId} / ${voiceId}):`, extractReadableError(err));
+
+        if (status === 401 || status === 403) {
+          // Chave inválida/sem permissão: trocar de modelo não ajuda
+          stopAllModels = true;
+          break;
+        }
+        const isTransient = status === 429 || status >= 500 || status === 0;
+        if (isTransient && attempt === 0) {
+          try {
+            await abortableSleep(status === 429 ? 1500 : 600, externalSignal);
+          } catch {
+            return failure(modelId, abortedMsg);
+          }
+          continue;
+        }
+        break;
+      } finally {
+        unlinkAbort();
       }
     }
-    return {
-      audioBase64: null,
-      audioMimeType: null,
-      useBrowserFallback: true,
-      voiceUsed: voiceName,
-      modelUsed: ttsModel,
-      voiceSource: 'browser',
-      ttsError: message,
-    };
   }
+
+  const message = extractReadableError(lastError);
+  if (isRateLimitError(lastError) || /429|limite|quota/i.test(message)) {
+    void sendOperationalAlertViaResend(
+      'tts-429',
+      'Limite 429 na ElevenLabs TTS',
+      `Modelo: ${lastModel}\nVoz: ${voiceId}\nErro: ${message}`
+    );
+  }
+  return failure(lastModel, message);
 }
 
 interface GreetingBody {
@@ -2623,6 +2608,21 @@ function isInternalOrPreviewHost(hostname: string): boolean {
   );
 }
 
+/**
+ * Detecta se a requisição veio de localhost (dev). Em localhost, o Modo Teste é
+ * liberado automaticamente, sem exigir ADMIN_TOKEN.
+ */
+function isLocalhostRequest(req: Request): boolean {
+  const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+  const hostWithoutPort = reqHost.split(':')[0].toLowerCase();
+  return (
+    !hostWithoutPort ||
+    hostWithoutPort === 'localhost' ||
+    hostWithoutPort === '127.0.0.1' ||
+    hostWithoutPort === '0.0.0.0'
+  );
+}
+
 function resolveOfficialDomainUrl(req?: Request): string {
   const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/$/, '');
   if (envAppUrl && envAppUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envAppUrl)) {
@@ -2672,16 +2672,16 @@ function getVerifiedPaidCallsCount(): number {
   const seenIds = new Set<string>();
   for (const [paymentId, rec] of paidPayments.entries()) {
     if (
-      isAsaasPaidStatus(rec.status) &&
+      isGatewayPaidStatus(rec.status) &&
       !paymentId.startsWith('debug_') &&
       !paymentId.startsWith('credit_')
     ) {
       seenIds.add(paymentId);
     }
   }
-  for (const [paymentId, rec] of asaasBuyersFallbackMap.entries()) {
+  for (const [paymentId, rec] of buyersFallbackMap.entries()) {
     if (
-      isAsaasPaidStatus(rec.status) &&
+      isGatewayPaidStatus(rec.status) &&
       !paymentId.startsWith('debug_') &&
       !paymentId.startsWith('credit_')
     ) {
@@ -2725,7 +2725,7 @@ const ROUTE_SEO_META: Record<string, {title: string; description: string; path: 
   '/suporte': {
     title: 'Suporte aos Pais & WhatsApp | Chamada Mágica do Papai Noel',
     description:
-      'Atendimento direto via WhatsApp e e-mail para recuperar Link Mágico, confirmar Pix via Asaas e ajustar áudio no iPhone Safari ou Android Chrome.',
+      'Atendimento direto via WhatsApp e e-mail para recuperar Link Mágico, confirmar Pix via Mercado Pago e ajustar áudio no iPhone Safari ou Android Chrome.',
     path: '/suporte',
   },
 };
@@ -3025,9 +3025,9 @@ export function createApp() {
     }, 24 * 60 * 60 * 1000).unref();
   }
 
-  // Webhook Asaas captura rawBody para validação HMAC-SHA256 / asaas-access-token
+  // Webhook Mercado Pago captura rawBody para validação HMAC-SHA256 / x-signature
   app.use(
-    '/api/pay/asaas',
+    '/api/webhooks/mercadopago',
     express.json({
       limit: '1mb',
       verify: (req, _res, buf) => {
@@ -3043,7 +3043,7 @@ export function createApp() {
     if (
       req.path === '/api/santa/reply' ||
       req.path === '/api/santa/audio' ||
-      req.path === '/api/pay/asaas'
+      req.path === '/api/webhooks/mercadopago'
     ) {
       next();
       return;
@@ -3159,7 +3159,7 @@ export function createApp() {
   app.get('/api/pay/config', (req: Request, res: Response) => {
     res.json({
       appUrl: resolveOfficialDomainUrl(req),
-      links: getAsaasPlanLinks(),
+      links: getMercadoPagoPlanLinks(),
       trust: getPublicTrustConfig(),
     });
   });
@@ -3187,7 +3187,12 @@ export function createApp() {
 
   app.post('/api/pay/create-link', checkPayLinkRateLimit, async (req: Request, res: Response) => {
     try {
-      const body = (req.body || {}) as {planId?: unknown; ref?: unknown};
+      const body = (req.body || {}) as {
+        planId?: unknown;
+        ref?: unknown;
+        parentName?: unknown;
+        parentEmail?: unknown;
+      };
       const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
       if (!rawPlanId || !(rawPlanId in PLAN_PRICES_BRL)) {
         res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia ou audio.'});
@@ -3197,65 +3202,98 @@ export function createApp() {
       const planId = rawPlanId as PlanId;
       const planSpec = PLAN_PRICES_BRL[planId];
       const refId = sanitizeRefId(body.ref);
-      const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
-      const callbackBaseUrl = resolveOfficialDomainUrl(req);
-      const successCallbackUrl = `${callbackBaseUrl}/?pagamento=ok`;
+      const parentName = typeof body.parentName === 'string' ? body.parentName.trim() : '';
+      const parentEmail =
+        typeof body.parentEmail === 'string' ? body.parentEmail.trim().toLowerCase() : '';
+      const accessToken = getMercadoPagoAccessToken();
 
-      if (!asaasApiKey) {
-        const staticLink = getAsaasPlanLinks()[planId];
+      const originBase = (
+        isLocalhostRequest(req) ? resolvePublicBaseUrl(req) : resolveOfficialDomainUrl(req)
+      ).replace(/\/$/, '');
+      const backUrl = `${originBase}/?chamada=true&plano=${encodeURIComponent(planId)}${
+        refId ? `&ref=${encodeURIComponent(refId)}` : ''
+      }`;
+      const isHttpsBackUrl = /^https:\/\//i.test(originBase);
+
+      if (!accessToken) {
+        const staticLink = getMercadoPagoPlanLinks()[planId];
         if (staticLink) {
           res.json({url: staticLink, planId, source: 'static-link'});
           return;
         }
         res.status(503).json({
-          error: 'ASAAS_API_KEY não configurada no servidor para criação dinâmica de link.',
+          error: 'MERCADOPAGO_ACCESS_TOKEN não configurado no servidor para criação dinâmica do checkout.',
         });
         return;
       }
 
-      const externalReference = refId ? `plan:${planId}|ref:${refId}` : planId;
+      const externalReference = refId ? `plan:${planId}|ref:${refId}` : `plan:${planId}`;
+      const notificationUrl = buildMercadoPagoNotificationUrl(req);
+      const payerName = splitFullName(parentName);
+
       const abortCtrl = new AbortController();
-      const timeout = setTimeout(() => abortCtrl.abort(), 8000);
+      const timeout = setTimeout(() => abortCtrl.abort(), 10000);
       try {
-        const apiRes = await fetch(`${getAsaasApiBaseUrl()}/paymentLinks`, {
+        const apiRes = await fetch(`${getMercadoPagoApiBaseUrl()}/checkout/preferences`, {
           method: 'POST',
           headers: {
-            access_token: asaasApiKey,
+            Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
-            'User-Agent': 'aistudio-build',
+            'X-Idempotency-Key': crypto.randomUUID(),
           },
           body: JSON.stringify({
-            name: `Chamada Mágica - Plano ${planId.toUpperCase()}`,
-            description: 'Videochamada personalizada do Papai Noel',
-            value: planSpec.value,
-            billingType: 'UNDEFINED',
-            chargeType: 'DETACHED',
-            externalReference,
-            callback: {
-              successUrl: successCallbackUrl,
-              autoRedirect: true,
+            items: [
+              {
+                title: `Chamada Mágica - ${planSpec.name}`,
+                description: 'Videochamada personalizada do Papai Noel',
+                quantity: 1,
+                currency_id: 'BRL',
+                unit_price: planSpec.value,
+              },
+            ],
+            ...(parentEmail
+              ? {
+                  payer: {
+                    email: parentEmail,
+                    ...(payerName.firstName ? {name: payerName.firstName} : {}),
+                    ...(payerName.lastName ? {surname: payerName.lastName} : {}),
+                  },
+                }
+              : {}),
+            back_urls: {
+              success: backUrl,
+              failure: backUrl,
+              pending: backUrl,
             },
+            // auto_return exige back_urls em HTTPS; em localhost (http) o Mercado Pago recusa.
+            ...(isHttpsBackUrl ? {auto_return: 'approved'} : {}),
+            external_reference: externalReference,
+            statement_descriptor: 'NOELCHAMA',
+            ...(notificationUrl ? {notification_url: notificationUrl} : {}),
           }),
           signal: abortCtrl.signal,
         });
 
         const json = (await apiRes.json().catch(() => ({}))) as {
           id?: string;
-          url?: string;
-          errors?: Array<{description?: string}>;
+          init_point?: string;
+          sandbox_init_point?: string;
+          message?: string;
+          error?: string;
         };
-        if (!apiRes.ok || !json.url) {
-          const detail = json.errors?.[0]?.description || `HTTP ${apiRes.status}`;
-          res.status(502).json({error: `Falha ao criar link Asaas: ${detail}`});
+        const redirectUrl = json.init_point || json.sandbox_init_point;
+        if (!apiRes.ok || !redirectUrl) {
+          const detail = json.message || json.error || `HTTP ${apiRes.status}`;
+          res.status(502).json({error: `Falha ao criar preferência no Mercado Pago: ${detail}`});
           return;
         }
 
         res.json({
           id: json.id,
-          url: json.url,
+          url: redirectUrl,
           planId,
           value: planSpec.value,
-          source: 'asaas-api',
+          source: 'mercadopago-api',
         });
       } finally {
         clearTimeout(timeout);
@@ -3284,7 +3322,7 @@ export function createApp() {
       const parentEmail =
         typeof body.parentEmail === 'string' ? body.parentEmail.trim().toLowerCase() : '';
       const parentCpfCnpj =
-        typeof body.parentCpfCnpj === 'string' ? body.parentCpfCnpj.trim() : '';
+        typeof body.parentCpfCnpj === 'string' ? body.parentCpfCnpj.trim().replace(/\D/g, '') : '';
 
       if (parentName.length < 2 || parentName.length > 80) {
         res.status(400).json({error: 'Informe seu nome completo para gerar o PIX.'});
@@ -3295,10 +3333,10 @@ export function createApp() {
         return;
       }
 
-      const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
-      if (!asaasApiKey) {
+      const accessToken = getMercadoPagoAccessToken();
+      if (!accessToken) {
         res.status(503).json({
-          error: 'ASAAS_API_KEY não configurada no servidor para gerar PIX.',
+          error: 'MERCADOPAGO_ACCESS_TOKEN não configurado no servidor para gerar o PIX.',
         });
         return;
       }
@@ -3306,93 +3344,77 @@ export function createApp() {
       const planId = rawPlanId as PlanId;
       const planSpec = PLAN_PRICES_BRL[planId];
       const refId = sanitizeRefId(body.ref);
-      const externalReference = refId ? `plan:${planId}|ref:${refId}` : planId;
-      const callbackBaseUrl = resolveOfficialDomainUrl(req);
-
-      const customerResult = await createOrFindAsaasCustomer({
-        name: parentName,
-        email: parentEmail,
-        cpfCnpj: parentCpfCnpj || undefined,
-        apiKey: asaasApiKey,
-      });
-      if (!customerResult.id) {
-        const msg = `Falha ao registrar cliente no Asaas: ${customerResult.error || 'erro desconhecido'}`;
-        void sendOperationalAlertViaResend('pix-create', 'Falha ao criar cliente Asaas no PIX', msg);
-        res.status(502).json({
-          error: msg,
-        });
-        return;
-      }
-
-      const tomorrowDueDate = new Date(Date.now() + 24 * 60 * 60 * 1000)
-        .toISOString()
-        .slice(0, 10);
+      const externalReference = refId ? `plan:${planId}|ref:${refId}` : `plan:${planId}`;
+      const {firstName, lastName} = splitFullName(parentName);
+      const notificationUrl = buildMercadoPagoNotificationUrl(req);
 
       const abortCtrl = new AbortController();
-      const timeout = setTimeout(() => abortCtrl.abort(), 9000);
+      const timeout = setTimeout(() => abortCtrl.abort(), 12000);
       try {
-        const payRes = await fetch(`${getAsaasApiBaseUrl()}/payments`, {
+        const payRes = await fetch(`${getMercadoPagoApiBaseUrl()}/v1/payments`, {
           method: 'POST',
           headers: {
-            access_token: asaasApiKey,
+            Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
-            'User-Agent': 'aistudio-build',
+            'X-Idempotency-Key': crypto.randomUUID(),
           },
           body: JSON.stringify({
-            customer: customerResult.id,
-            billingType: 'PIX',
-            value: planSpec.value,
-            dueDate: tomorrowDueDate,
+            transaction_amount: planSpec.value,
             description: `Chamada Mágica - ${planSpec.name}`,
-            externalReference,
-            callback: {
-              successUrl: `${callbackBaseUrl}/?pagamento=ok`,
-              autoRedirect: true,
+            payment_method_id: 'pix',
+            external_reference: externalReference,
+            payer: {
+              email: parentEmail,
+              ...(firstName ? {first_name: firstName} : {}),
+              ...(lastName ? {last_name: lastName} : {}),
+              ...(parentCpfCnpj
+                ? {
+                    identification: {
+                      type: parentCpfCnpj.length > 11 ? 'CNPJ' : 'CPF',
+                      number: parentCpfCnpj,
+                    },
+                  }
+                : {}),
             },
+            ...(notificationUrl ? {notification_url: notificationUrl} : {}),
           }),
           signal: abortCtrl.signal,
         });
 
         const payJson = (await payRes.json().catch(() => ({}))) as {
-          id?: string;
+          id?: number | string;
           status?: string;
-          errors?: Array<{description?: string}>;
+          message?: string;
+          error?: string;
+          point_of_interaction?: {
+            transaction_data?: {
+              qr_code?: string;
+              qr_code_base64?: string;
+              ticket_url?: string;
+            };
+          };
         };
-        if (!payRes.ok || !payJson.id) {
-          const detail = payJson.errors?.[0]?.description || `HTTP ${payRes.status}`;
-          const msg = `Falha ao criar cobrança PIX no Asaas: ${detail}`;
-          void sendOperationalAlertViaResend('pix-create', 'Falha ao criar cobrança PIX no Asaas', msg);
+
+        const paymentId =
+          payJson.id !== undefined && payJson.id !== null ? String(payJson.id) : '';
+        const txData = payJson.point_of_interaction?.transaction_data;
+        const qrCode = typeof txData?.qr_code === 'string' ? txData.qr_code : '';
+        const qrCodeBase64 = sanitizeMercadoPagoQrBase64(txData?.qr_code_base64);
+
+        if (!payRes.ok || !paymentId || !qrCode || !qrCodeBase64) {
+          const detail = payJson.message || payJson.error || `HTTP ${payRes.status}`;
+          const msg = `Falha ao criar cobrança PIX no Mercado Pago: ${detail}`;
+          void sendOperationalAlertViaResend(
+            'pix-create',
+            'Falha ao criar cobrança PIX no Mercado Pago',
+            msg
+          );
           res.status(502).json({error: msg});
           return;
         }
 
-        const qrRes = await fetch(
-          `${getAsaasApiBaseUrl()}/payments/${encodeURIComponent(payJson.id)}/pixQrCode`,
-          {
-            method: 'GET',
-            headers: {
-              access_token: asaasApiKey,
-              'User-Agent': 'aistudio-build',
-            },
-            signal: abortCtrl.signal,
-          }
-        );
-        const qrJson = (await qrRes.json().catch(() => ({}))) as {
-          encodedImage?: string;
-          payload?: string;
-          expirationDate?: string;
-          errors?: Array<{description?: string}>;
-        };
-        if (!qrRes.ok || !qrJson.payload || !qrJson.encodedImage) {
-          const detail = qrJson.errors?.[0]?.description || `HTTP ${qrRes.status}`;
-          const msg = `Falha ao obter QR Code PIX no Asaas: ${detail}`;
-          void sendOperationalAlertViaResend('pix-create', 'Falha ao obter QR Code PIX no Asaas', msg);
-          res.status(502).json({error: msg});
-          return;
-        }
-
-        pendingPixPayments.set(payJson.id, {
-          paymentId: payJson.id,
+        pendingPixPayments.set(paymentId, {
+          paymentId,
           planId,
           value: planSpec.value,
           customerName: parentName,
@@ -3402,13 +3424,12 @@ export function createApp() {
         });
 
         res.json({
-          paymentId: payJson.id,
+          paymentId,
           planId,
           value: planSpec.value,
-          payload: qrJson.payload,
-          encodedImage: qrJson.encodedImage,
-          expirationDate: qrJson.expirationDate,
-          status: payJson.status || 'PENDING',
+          payload: qrCode,
+          encodedImage: qrCodeBase64,
+          status: payJson.status || 'pending',
         });
       } finally {
         clearTimeout(timeout);
@@ -3429,61 +3450,26 @@ export function createApp() {
       }
 
       const webhookRecord = paidPayments.get(paymentId);
-      const existingBuyer = await getAsaasBuyerDoc(paymentId);
+      const existingBuyer = await getBuyerDoc(paymentId);
       const pendingMeta = pendingPixPayments.get(paymentId);
-      const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
+      const accessToken = getMercadoPagoAccessToken();
 
       let apiStatus = '';
-      let apiPaymentData: {
-        status?: string;
-        value?: number;
-        billingType?: string;
-        description?: string;
-        externalReference?: string;
-        customer?: string;
-        paymentDate?: string;
-      } | null = null;
+      let apiPaymentData: MercadoPagoPayment | null = null;
 
-      if (asaasApiKey && (!webhookRecord || !webhookRecord.token)) {
-        const abortCtrl = new AbortController();
-        const timeout = setTimeout(() => abortCtrl.abort(), 7000);
-        try {
-          const apiRes = await fetch(
-            `${getAsaasApiBaseUrl()}/payments/${encodeURIComponent(paymentId)}`,
-            {
-              method: 'GET',
-              headers: {
-                access_token: asaasApiKey,
-                'User-Agent': 'aistudio-build',
-              },
-              signal: abortCtrl.signal,
-            }
-          );
-          if (apiRes.ok) {
-            apiPaymentData = (await apiRes.json()) as {
-              status?: string;
-              value?: number;
-              billingType?: string;
-              description?: string;
-              externalReference?: string;
-              customer?: string;
-              paymentDate?: string;
-            };
-            apiStatus = (apiPaymentData.status || '').toUpperCase();
-          }
-        } finally {
-          clearTimeout(timeout);
-        }
+      if (accessToken && (!webhookRecord || !webhookRecord.token)) {
+        apiPaymentData = await fetchMercadoPagoPayment(paymentId, accessToken, 7000);
+        apiStatus = (apiPaymentData?.status || '').toLowerCase();
       }
 
-      const apiConfirmed = isAsaasPaidStatus(apiStatus);
-      const existingPaid = Boolean(existingBuyer && isAsaasPaidStatus(existingBuyer.status));
+      const apiConfirmed = isGatewayPaidStatus(apiStatus);
+      const existingPaid = Boolean(existingBuyer && isGatewayPaidStatus(existingBuyer.status));
       const webhookPaid = Boolean(webhookRecord);
 
       if (!apiConfirmed && !existingPaid && !webhookPaid) {
         res.json({
           paid: false,
-          status: apiStatus || existingBuyer?.status || 'PENDING',
+          status: apiStatus || existingBuyer?.status || 'pending',
           paymentId,
         });
         return;
@@ -3494,13 +3480,16 @@ export function createApp() {
         webhookRecord?.planId ||
         pendingMeta?.planId ||
         inferPlanIdFromPayment({
-          externalReference: apiPaymentData?.externalReference,
+          externalReference: apiPaymentData?.external_reference,
           description: apiPaymentData?.description,
-          value: apiPaymentData?.value,
+          value: apiPaymentData?.transaction_amount,
         });
 
       const finalValue =
-        apiPaymentData?.value ?? webhookRecord?.value ?? existingBuyer?.amount ?? pendingMeta?.value;
+        apiPaymentData?.transaction_amount ??
+        webhookRecord?.value ??
+        existingBuyer?.amount ??
+        pendingMeta?.value;
       const amountCheck = validatePaymentAmount(finalPlanId, finalValue);
       if (!amountCheck.ok) {
         res.status(400).json({
@@ -3515,30 +3504,27 @@ export function createApp() {
       const finalRef =
         existingBuyer?.ref ||
         webhookRecord?.ref ||
-        extractRefFromExternalReference(apiPaymentData?.externalReference) ||
+        extractRefFromExternalReference(apiPaymentData?.external_reference) ||
         pendingMeta?.ref;
 
-      const fetchedCustomer = apiPaymentData?.customer
-        ? await fetchAsaasCustomer(apiPaymentData.customer, asaasApiKey)
-        : {name: '', phone: '', email: ''};
-
+      const payer = extractMercadoPagoPayer(apiPaymentData?.payer);
       const buyer = {
         name:
-          fetchedCustomer.name ||
+          payer.name ||
           existingBuyer?.buyer?.name ||
           webhookRecord?.customerName ||
           pendingMeta?.customerName ||
           '',
-        phone: fetchedCustomer.phone || existingBuyer?.buyer?.phone || '',
+        phone: payer.phone || existingBuyer?.buyer?.phone || '',
         email: (
-          fetchedCustomer.email ||
+          payer.email ||
           existingBuyer?.buyer?.email ||
           webhookRecord?.customerEmail ||
           pendingMeta?.customerEmail ||
           ''
         ).toLowerCase(),
-        ...(fetchedCustomer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj
-          ? {cpfCnpj: fetchedCustomer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj}
+        ...(payer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj
+          ? {cpfCnpj: payer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj}
           : {}),
       };
 
@@ -3563,25 +3549,28 @@ export function createApp() {
         typeof finalValue === 'number' && Number.isFinite(finalValue)
           ? finalValue
           : PLAN_PRICES_BRL[finalPlanId].value;
+      const resolvedStatus =
+        (apiPaymentData?.status || existingBuyer?.status || webhookRecord?.status || 'approved')
+          .toLowerCase();
 
-      await persistAsaasBuyerRecord({
+      await persistBuyerRecord({
         paymentId,
         planId: finalPlanId,
-        status: apiStatus || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        status: resolvedStatus,
         amount: resolvedAmount,
-        billingType: apiPaymentData?.billingType || existingBuyer?.billingType || 'PIX',
-        customerId: apiPaymentData?.customer || existingBuyer?.customerId,
+        billingType: apiPaymentData?.payment_method_id || existingBuyer?.billingType || 'pix',
+        customerId: existingBuyer?.customerId,
         buyer,
         ref: finalRef,
         token,
         expiresAtMs,
-        paidAt: apiPaymentData?.paymentDate || existingBuyer?.timestamps?.paidAt,
+        paidAt: apiPaymentData?.date_approved || existingBuyer?.timestamps?.paidAt,
       });
 
       paidPayments.set(paymentId, {
         paymentId,
         planId: finalPlanId,
-        status: apiStatus || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        status: resolvedStatus,
         value: resolvedAmount,
         customerName: buyer.name || undefined,
         customerEmail: buyer.email || undefined,
@@ -3598,7 +3587,7 @@ export function createApp() {
       const magicLink = `/?chamada=true&token=${encodeURIComponent(token)}`;
       res.json({
         paid: true,
-        status: apiStatus || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        status: resolvedStatus,
         paymentId,
         planId: finalPlanId,
         token,
@@ -3610,113 +3599,102 @@ export function createApp() {
     }
   });
 
-  app.post('/api/pay/asaas', async (req: Request, res: Response) => {
-    const webhookSecret = (process.env.ASAAS_WEBHOOK_TOKEN || '').trim();
+  app.post('/api/webhooks/mercadopago', async (req: Request, res: Response) => {
+    const webhookSecret = (process.env.MERCADOPAGO_WEBHOOK_SECRET || '').trim();
     const envSecret = (process.env.SECRET || '').trim();
     const authSecret = webhookSecret || envSecret;
 
     if (!authSecret) {
       void sendOperationalAlertViaResend(
-        'asaas-webhook',
-        'Webhook Asaas sem ASAAS_WEBHOOK_TOKEN configurado',
-        'Requisição recebida em /api/pay/asaas mas ASAAS_WEBHOOK_TOKEN está vazio.'
+        'mercadopago-webhook',
+        'Webhook Mercado Pago sem MERCADOPAGO_WEBHOOK_SECRET configurado',
+        'Requisição recebida em /api/webhooks/mercadopago mas o segredo está vazio.'
       );
-      res.status(503).json({error: 'ASAAS_WEBHOOK_TOKEN não configurado no servidor.'});
+      res.status(503).json({error: 'MERCADOPAGO_WEBHOOK_SECRET não configurado no servidor.'});
       return;
     }
 
-    const accessTokenHeader = (req.get('asaas-access-token') || '').trim();
-    const sigHeaderRaw = (
-      req.get('x-asaas-signature') ||
-      req.get('asaas-signature') ||
-      ''
-    ).trim();
+    const body = (req.body || {}) as {
+      id?: number | string;
+      type?: string;
+      action?: string;
+      live_mode?: boolean;
+      data?: {id?: number | string};
+    };
+    const rawPaymentId =
+      body.data && body.data.id !== undefined && body.data.id !== null
+        ? String(body.data.id)
+        : body.id !== undefined && body.id !== null
+          ? String(body.id)
+          : '';
+    const paymentId = rawPaymentId.trim();
+
+    const parseSignature = (raw: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const part of raw.split(',')) {
+        const eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        out[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+      }
+      return out;
+    };
+
+    const signatureHeader = (req.get('x-signature') || '').trim();
+    const requestId = (req.get('x-request-id') || '').trim();
+    const sigParts = parseSignature(signatureHeader);
+    const ts = sigParts.ts || '';
+    const v1 = sigParts.v1 || '';
 
     let signatureValid = false;
-    if (accessTokenHeader && timingSafeStringEqual(accessTokenHeader, authSecret)) {
+    if (ts && v1 && paymentId) {
+      const manifest = `id:${paymentId};request-id:${requestId};ts:${ts};`;
+      const expected = crypto.createHmac('sha256', authSecret).update(manifest).digest('hex');
+      signatureValid = timingSafeStringEqual(v1.toLowerCase(), expected.toLowerCase());
+    }
+    const sharedTokenHeader = (
+      req.get('mercadopago-access-token') ||
+      req.get('x-webhook-token') ||
+      ''
+    ).trim();
+    if (!signatureValid && sharedTokenHeader && timingSafeStringEqual(sharedTokenHeader, authSecret)) {
       signatureValid = true;
-    } else if (sigHeaderRaw) {
-      const rawBody =
-        (req as Request & {rawBody?: Buffer}).rawBody ||
-        Buffer.from(JSON.stringify(req.body || {}), 'utf8');
-      const normalizedSig = sigHeaderRaw.replace(/^sha256=/i, '');
-      const expectedHex = crypto.createHmac('sha256', authSecret).update(rawBody).digest('hex');
-      const expectedBase64 = crypto
-        .createHmac('sha256', authSecret)
-        .update(rawBody)
-        .digest('base64');
-      if (
-        timingSafeStringEqual(normalizedSig.toLowerCase(), expectedHex.toLowerCase()) ||
-        timingSafeStringEqual(normalizedSig, expectedBase64)
-      ) {
-        signatureValid = true;
-      }
     }
 
     if (!signatureValid) {
       void sendOperationalAlertViaResend(
-        'asaas-webhook',
-        'Assinatura inválida no webhook Asaas',
-        `IP: ${req.ip || 'unknown'} | header presente=${Boolean(accessTokenHeader || sigHeaderRaw)}`
+        'mercadopago-webhook',
+        'Assinatura inválida no webhook do Mercado Pago',
+        `IP: ${req.ip || 'unknown'} | type=${body.type || ''} | id=${paymentId}`
       );
-      res.status(401).json({error: 'Assinatura do webhook Asaas inválida.'});
+      res.status(401).json({error: 'Assinatura do webhook do Mercado Pago inválida.'});
       return;
     }
-
-    interface AsaasWebhookPayment {
-      id?: string;
-      status?: string;
-      value?: number;
-      billingType?: string;
-      description?: string;
-      externalReference?: string;
-      customer?: string;
-      paymentDate?: string;
-      customerEmail?: string;
-      customerName?: string;
-    }
-
-    const body = (req.body || {}) as AsaasWebhookPayment & {
-      event?: string;
-      payment?: AsaasWebhookPayment;
-    };
-
-    const payment: AsaasWebhookPayment = body.payment || body;
-    const paymentId = typeof payment.id === 'string' ? payment.id.trim() : '';
-    const event = (body.event || '').toUpperCase();
-    const status = (payment.status || '').toUpperCase();
 
     if (!paymentId || !/^[A-Za-z0-9_-]{3,80}$/.test(paymentId)) {
       void sendOperationalAlertViaResend(
-        'asaas-webhook',
-        'Payload inválido no webhook Asaas (payment.id)',
-        `Event: ${event} | Status: ${status}`
+        'mercadopago-webhook',
+        'Payload inválido no webhook do Mercado Pago (data.id)',
+        `type=${body.type || ''} action=${body.action || ''}`
       );
-      res.status(400).json({error: 'payment.id inválido no payload Asaas.'});
+      res.status(400).json({error: 'data.id inválido no payload do Mercado Pago.'});
       return;
     }
 
-    const isPaidEvent = isAsaasPaidStatus(event) || isAsaasPaidStatus(status);
-    if (!isPaidEvent) {
-      res.json({ok: true, received: true, paid: false, paymentId, status});
+    const accessToken = getMercadoPagoAccessToken();
+    const apiPayment = accessToken
+      ? await fetchMercadoPagoPayment(paymentId, accessToken, 8000)
+      : null;
+    const status = (apiPayment?.status || '').toLowerCase();
+
+    if (!isGatewayPaidStatus(status)) {
+      res.json({ok: true, received: true, paid: false, paymentId, status: status || 'pending'});
       return;
     }
 
-    const existingDoc = await getAsaasBuyerDoc(paymentId);
+    const existingDoc = await getBuyerDoc(paymentId);
     const existingMem = paidPayments.get(paymentId);
-    if (existingDoc && isAsaasPaidStatus(existingDoc.status) && existingDoc.callGrant?.tokenHash) {
-      if (existingMem?.token) {
-        res.json({
-          ok: true,
-          received: true,
-          paid: true,
-          idempotent: true,
-          paymentId,
-          planId: existingDoc.planId,
-          token: existingMem.token,
-        });
-        return;
-      }
+    if (existingDoc && isGatewayPaidStatus(existingDoc.status) && existingDoc.callGrant?.tokenHash) {
+      const token = existingMem?.token;
       res.json({
         ok: true,
         received: true,
@@ -3724,6 +3702,7 @@ export function createApp() {
         idempotent: true,
         paymentId,
         planId: existingDoc.planId,
+        ...(token ? {token} : {}),
       });
       return;
     }
@@ -3731,35 +3710,32 @@ export function createApp() {
     const planId =
       existingMem?.planId ||
       inferPlanIdFromPayment({
-        externalReference: payment.externalReference,
-        description: payment.description,
-        value: payment.value,
+        externalReference: apiPayment?.external_reference,
+        description: apiPayment?.description,
+        value: apiPayment?.transaction_amount,
       });
 
-    const amountCheck = validatePaymentAmount(planId, payment.value);
+    const amountCheck = validatePaymentAmount(planId, apiPayment?.transaction_amount);
     if (!amountCheck.ok) {
       const msg = `Valor do pagamento divergente para o plano ${planId}: esperado >= R$ ${amountCheck.expected.toFixed(2)}.`;
       void sendOperationalAlertViaResend(
-        'asaas-webhook',
-        `Valor divergente no webhook Asaas (${paymentId})`,
+        'mercadopago-webhook',
+        `Valor divergente no webhook Mercado Pago (${paymentId})`,
         msg
       );
-      res.status(400).json({
-        error: msg,
-      });
+      res.status(400).json({error: msg});
       return;
     }
 
-    const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
-    const fetchedCustomer = await fetchAsaasCustomer(payment.customer, asaasApiKey);
+    const payer = extractMercadoPagoPayer(apiPayment?.payer);
     const buyer = {
-      name: fetchedCustomer.name || payment.customerName || existingMem?.customerName || '',
-      phone: fetchedCustomer.phone || '',
-      email: (fetchedCustomer.email || payment.customerEmail || existingMem?.customerEmail || '').toLowerCase(),
-      ...(fetchedCustomer.cpfCnpj ? {cpfCnpj: fetchedCustomer.cpfCnpj} : {}),
+      name: payer.name || existingMem?.customerName || '',
+      phone: payer.phone || '',
+      email: (payer.email || existingMem?.customerEmail || '').toLowerCase(),
+      ...(payer.cpfCnpj ? {cpfCnpj: payer.cpfCnpj} : {}),
     };
 
-    const ref = existingMem?.ref || extractRefFromExternalReference(payment.externalReference);
+    const ref = existingMem?.ref || extractRefFromExternalReference(apiPayment?.external_reference);
     const now = Date.now();
     const expiresAtMs = now + 7 * 24 * 60 * 60 * 1000;
     const token =
@@ -3776,28 +3752,28 @@ export function createApp() {
       });
 
     const finalAmount =
-      typeof payment.value === 'number' && Number.isFinite(payment.value)
-        ? payment.value
+      typeof apiPayment?.transaction_amount === 'number' &&
+      Number.isFinite(apiPayment.transaction_amount)
+        ? apiPayment.transaction_amount
         : PLAN_PRICES_BRL[planId].value;
 
-    await persistAsaasBuyerRecord({
+    await persistBuyerRecord({
       paymentId,
       planId,
-      status: status || 'CONFIRMED',
+      status: status || 'approved',
       amount: finalAmount,
-      billingType: typeof payment.billingType === 'string' ? payment.billingType : undefined,
-      customerId: typeof payment.customer === 'string' ? payment.customer : undefined,
+      billingType: apiPayment?.payment_method_id || 'pix',
       buyer,
       ref,
       token,
       expiresAtMs,
-      paidAt: typeof payment.paymentDate === 'string' ? payment.paymentDate : undefined,
+      paidAt: apiPayment?.date_approved,
     });
 
     paidPayments.set(paymentId, {
       paymentId,
       planId,
-      status: status || 'CONFIRMED',
+      status: status || 'approved',
       value: finalAmount,
       customerEmail: buyer.email || undefined,
       customerName: buyer.name || undefined,
@@ -3824,61 +3800,26 @@ export function createApp() {
       }
 
       const webhookRecord = paidPayments.get(paymentId);
-      const existingBuyer = await getAsaasBuyerDoc(paymentId);
-      const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
+      const existingBuyer = await getBuyerDoc(paymentId);
+      const pendingMeta = pendingPixPayments.get(paymentId);
+      const accessToken = getMercadoPagoAccessToken();
       const incomingRef = sanitizeRefId(body.ref);
 
       let apiConfirmed = false;
-      let apiPaymentData: {
-        status?: string;
-        value?: number;
-        billingType?: string;
-        description?: string;
-        externalReference?: string;
-        customer?: string;
-        paymentDate?: string;
-      } | null = null;
-
-      if (asaasApiKey) {
-        const abortCtrl = new AbortController();
-        const timeout = setTimeout(() => abortCtrl.abort(), 8000);
-        try {
-          const apiRes = await fetch(
-            `${getAsaasApiBaseUrl()}/payments/${encodeURIComponent(paymentId)}`,
-            {
-              method: 'GET',
-              headers: {
-                access_token: asaasApiKey,
-                'User-Agent': 'aistudio-build',
-              },
-              signal: abortCtrl.signal,
-            }
-          );
-          if (apiRes.ok) {
-            apiPaymentData = (await apiRes.json()) as {
-              status?: string;
-              value?: number;
-              billingType?: string;
-              description?: string;
-              externalReference?: string;
-              customer?: string;
-              paymentDate?: string;
-            };
-            apiConfirmed = isAsaasPaidStatus(apiPaymentData.status);
-          }
-        } finally {
-          clearTimeout(timeout);
-        }
+      let apiPaymentData: MercadoPagoPayment | null = null;
+      if (accessToken) {
+        apiPaymentData = await fetchMercadoPagoPayment(paymentId, accessToken, 8000);
+        apiConfirmed = isGatewayPaidStatus(apiPaymentData?.status);
       }
 
-      const existingPaid = Boolean(existingBuyer && isAsaasPaidStatus(existingBuyer.status));
+      const existingPaid = Boolean(existingBuyer && isGatewayPaidStatus(existingBuyer.status));
       const isConfirmed = apiConfirmed || Boolean(webhookRecord) || existingPaid;
       if (!isConfirmed) {
         res.status(402).json({
           paid: false,
-          error: asaasApiKey
-            ? 'Pagamento ainda não confirmado na API do Asaas.'
-            : 'Pagamento não localizado via webhook Asaas.',
+          error: accessToken
+            ? 'Pagamento ainda não confirmado na API do Mercado Pago.'
+            : 'Pagamento não localizado via webhook do Mercado Pago.',
         });
         return;
       }
@@ -3886,14 +3827,19 @@ export function createApp() {
       const finalPlanId =
         existingBuyer?.planId ||
         webhookRecord?.planId ||
+        pendingMeta?.planId ||
         inferPlanIdFromPayment({
           requestedPlanId: body.planId,
-          externalReference: apiPaymentData?.externalReference,
+          externalReference: apiPaymentData?.external_reference,
           description: apiPaymentData?.description,
-          value: apiPaymentData?.value,
+          value: apiPaymentData?.transaction_amount,
         });
 
-      const finalValue = apiPaymentData?.value ?? webhookRecord?.value ?? existingBuyer?.amount;
+      const finalValue =
+        apiPaymentData?.transaction_amount ??
+        webhookRecord?.value ??
+        existingBuyer?.amount ??
+        pendingMeta?.value;
       const amountCheck = validatePaymentAmount(finalPlanId, finalValue);
       if (!amountCheck.ok) {
         res.status(400).json({
@@ -3906,23 +3852,28 @@ export function createApp() {
       const finalRef =
         existingBuyer?.ref ||
         webhookRecord?.ref ||
-        extractRefFromExternalReference(apiPaymentData?.externalReference) ||
+        extractRefFromExternalReference(apiPaymentData?.external_reference) ||
+        pendingMeta?.ref ||
         incomingRef;
 
-      const fetchedCustomer = apiPaymentData?.customer
-        ? await fetchAsaasCustomer(apiPaymentData.customer, asaasApiKey)
-        : {name: '', phone: '', email: ''};
+      const payer = extractMercadoPagoPayer(apiPaymentData?.payer);
       const buyer = {
-        name: fetchedCustomer.name || existingBuyer?.buyer?.name || webhookRecord?.customerName || '',
-        phone: fetchedCustomer.phone || existingBuyer?.buyer?.phone || '',
+        name:
+          payer.name ||
+          existingBuyer?.buyer?.name ||
+          webhookRecord?.customerName ||
+          pendingMeta?.customerName ||
+          '',
+        phone: payer.phone || existingBuyer?.buyer?.phone || '',
         email: (
-          fetchedCustomer.email ||
+          payer.email ||
           existingBuyer?.buyer?.email ||
           webhookRecord?.customerEmail ||
+          pendingMeta?.customerEmail ||
           ''
         ).toLowerCase(),
-        ...(fetchedCustomer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj
-          ? {cpfCnpj: fetchedCustomer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj}
+        ...(payer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj
+          ? {cpfCnpj: payer.cpfCnpj || existingBuyer?.buyer?.cpfCnpj}
           : {}),
       };
 
@@ -3947,25 +3898,31 @@ export function createApp() {
         typeof finalValue === 'number' && Number.isFinite(finalValue)
           ? finalValue
           : PLAN_PRICES_BRL[finalPlanId].value;
+      const resolvedStatus = (
+        apiPaymentData?.status ||
+        existingBuyer?.status ||
+        webhookRecord?.status ||
+        'approved'
+      ).toLowerCase();
 
-      await persistAsaasBuyerRecord({
+      await persistBuyerRecord({
         paymentId,
         planId: finalPlanId,
-        status: apiPaymentData?.status || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        status: resolvedStatus,
         amount: resolvedAmount,
-        billingType: apiPaymentData?.billingType || existingBuyer?.billingType,
-        customerId: apiPaymentData?.customer || existingBuyer?.customerId,
+        billingType: apiPaymentData?.payment_method_id || existingBuyer?.billingType || 'pix',
+        customerId: existingBuyer?.customerId,
         buyer,
         ref: finalRef,
         token,
         expiresAtMs,
-        paidAt: apiPaymentData?.paymentDate || existingBuyer?.timestamps?.paidAt,
+        paidAt: apiPaymentData?.date_approved || existingBuyer?.timestamps?.paidAt,
       });
 
       paidPayments.set(paymentId, {
         paymentId,
         planId: finalPlanId,
-        status: apiPaymentData?.status || existingBuyer?.status || webhookRecord?.status || 'CONFIRMED',
+        status: resolvedStatus,
         value: resolvedAmount,
         customerName: buyer.name || undefined,
         customerEmail: buyer.email || undefined,
@@ -3982,8 +3939,7 @@ export function createApp() {
       const magicLink = `/?chamada=true&token=${encodeURIComponent(token)}`;
       res.json({
         paid: true,
-        doubleConfirmed: apiConfirmed || source === 'webhook' || source === 'both',
-        source,
+        status: resolvedStatus,
         paymentId,
         planId: finalPlanId,
         token,
@@ -4085,7 +4041,9 @@ export function createApp() {
     const cookies = parseCookies(req);
     const cookieParentId = verifyParentSessionCookie(cookies.santa_parent_session);
     if (!cookieParentId || !parentsMap.has(cookieParentId)) {
-      res.status(404).json({error: 'Sessão de responsável não encontrada.'});
+      // Sem sessão ativa: responde 200 com parent nulo. O cliente já trata a ausência
+      // de responsável graciosamente e assim evitamos o 404 ruidoso no console.
+      res.json({parent: null, magics: []});
       return;
     }
     const account = parentsMap.get(cookieParentId)!;
@@ -4207,7 +4165,7 @@ export function createApp() {
         'reply_fallback_1.wav',
         'reply_fallback_2.wav',
       ],
-      liveTtsNote: 'Nomes fora do banco usam síntese Gemini TTS ao vivo na chamada.',
+      liveTtsNote: 'Nomes fora do banco usam síntese ElevenLabs TTS ao vivo na chamada.',
     });
   });
 
@@ -4238,7 +4196,8 @@ export function createApp() {
         body.maxPerDay !== null &&
         Number.isFinite(Number(body.maxPerDay)) &&
         Number(body.maxPerDay) > 0;
-      const maxPerDay = hasExplicitMaxPerDay ? Math.floor(Number(body.maxPerDay)) : 90;
+      // ElevenLabs não tem o teto de 10 RPD do Gemini: o padrão cobre o banco inteiro (129 clipes) + extraNames
+      const maxPerDay = hasExplicitMaxPerDay ? Math.floor(Number(body.maxPerDay)) : 400;
 
       const bankDir = getAudioBankDirectory();
       fs.mkdirSync(bankDir, {recursive: true});
@@ -4330,7 +4289,7 @@ export function createApp() {
 
         if (didSynthesizeBefore) {
           try {
-            await abortableSleep(6500, routeAbortController.signal);
+            await abortableSleep(350, routeAbortController.signal);
           } catch {
             break;
           }
@@ -4340,7 +4299,7 @@ export function createApp() {
         let synth: {audioBase64: string | null; audioMimeType?: string | null; ttsError?: string | null} = {audioBase64: null};
         let attempt = 0;
         const maxAttempts = 3;
-        const backoffDelays = [30000, 60000, 120000];
+        const backoffDelays = [3000, 8000, 15000];
         let lastErrorMsg = '';
 
         while (attempt < maxAttempts) {
@@ -4348,7 +4307,7 @@ export function createApp() {
           synth = await synthesizeSantaVoice(
             clip.text,
             undefined,
-            DEFAULT_GEMINI_TTS_MODEL,
+            undefined,
             routeAbortController.signal
           );
           if (synth.audioBase64) {
@@ -4357,9 +4316,9 @@ export function createApp() {
           }
           const errMsg = synth.ttsError || 'Falha na síntese TTS.';
           lastErrorMsg = errMsg;
-          const isQuota429 = /429|RESOURCE_EXHAUSTED|limite|cota/i.test(errMsg);
+          const isQuota429 = /429|RESOURCE_EXHAUSTED|limite|cota|quota/i.test(errMsg);
           if (isQuota429 && attempt < maxAttempts - 1) {
-            const delayMs = backoffDelays[attempt] || 120000;
+            const delayMs = backoffDelays[attempt] || 15000;
             attempt++;
             try {
               await abortableSleep(delayMs, routeAbortController.signal);
@@ -4452,7 +4411,7 @@ export function createApp() {
         customerEmail?: string;
         ref?: string;
         verifiedAt?: string;
-        source: 'asaas-api' | 'webhook' | 'api' | 'both';
+        source: 'mercadopago-api' | 'webhook' | 'api' | 'both';
       }
     >();
 
@@ -4470,60 +4429,66 @@ export function createApp() {
       });
     }
 
-    const asaasApiKey = (process.env.ASAAS_API_KEY || '').trim();
-    let asaasError: string | null = null;
+    const mercadoPagoAccessToken = getMercadoPagoAccessToken();
+    let mercadoPagoError: string | null = null;
 
-    if (asaasApiKey) {
+    if (mercadoPagoAccessToken) {
       const abortCtrl = new AbortController();
       const timeout = setTimeout(() => abortCtrl.abort(), 5000);
       try {
-        const asaasRes = await fetch(`${getAsaasApiBaseUrl()}/payments?limit=50`, {
-          method: 'GET',
-          headers: {
-            access_token: asaasApiKey,
-            'User-Agent': 'aistudio-build',
-          },
-          signal: abortCtrl.signal,
-        });
-        if (!asaasRes.ok) {
-          asaasError = `HTTP ${asaasRes.status}`;
+        const mpRes = await fetch(
+          `${getMercadoPagoApiBaseUrl()}/v1/payments/search?sort=date_created&criteria=desc&limit=50`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${mercadoPagoAccessToken}`,
+              'User-Agent': 'noelchama-server',
+            },
+            signal: abortCtrl.signal,
+          }
+        );
+        if (!mpRes.ok) {
+          mercadoPagoError = `HTTP ${mpRes.status}`;
         } else {
-          const json = (await asaasRes.json()) as {
-            data?: Array<{
-              id?: string;
+          const json = (await mpRes.json()) as {
+            results?: Array<{
+              id?: number | string;
               status?: string;
-              value?: number;
+              transaction_amount?: number;
               description?: string;
-              externalReference?: string;
-              dateCreated?: string;
-              paymentDate?: string;
+              external_reference?: string;
+              date_created?: string;
+              date_approved?: string;
             }>;
           };
-          for (const item of json.data || []) {
-            const id = typeof item.id === 'string' ? item.id.trim() : '';
+          for (const item of json.results || []) {
+            const id = item.id !== undefined && item.id !== null ? String(item.id).trim() : '';
             if (!id) continue;
             const existing = paymentMap.get(id);
             const inferredPlan = inferPlanIdFromPayment({
-              externalReference: item.externalReference,
+              externalReference: item.external_reference,
               description: item.description,
-              value: item.value,
+              value: item.transaction_amount,
             });
-            const extractedRef = extractRefFromExternalReference(item.externalReference);
+            const extractedRef = extractRefFromExternalReference(item.external_reference);
             paymentMap.set(id, {
               paymentId: id,
               planId: existing?.planId || inferredPlan,
-              status: item.status || existing?.status || 'UNKNOWN',
-              value: typeof item.value === 'number' ? item.value : existing?.value,
+              status: item.status || existing?.status || 'unknown',
+              value:
+                typeof item.transaction_amount === 'number'
+                  ? item.transaction_amount
+                  : existing?.value,
               customerName: existing?.customerName,
               customerEmail: existing?.customerEmail,
               ref: existing?.ref || extractedRef,
-              verifiedAt: existing?.verifiedAt || item.paymentDate || item.dateCreated,
-              source: existing ? existing.source : 'asaas-api',
+              verifiedAt: existing?.verifiedAt || item.date_approved || item.date_created,
+              source: existing ? existing.source : 'mercadopago-api',
             });
           }
         }
       } catch (err) {
-        asaasError = extractReadableError(err);
+        mercadoPagoError = extractReadableError(err);
       } finally {
         clearTimeout(timeout);
       }
@@ -4564,8 +4529,8 @@ export function createApp() {
 
     res.json({
       generatedAt: new Date().toISOString(),
-      asaasConfigured: Boolean(asaasApiKey),
-      asaasError,
+      mercadoPagoConfigured: Boolean(mercadoPagoAccessToken),
+      mercadoPagoError,
       payments: Array.from(paymentMap.values()),
       parents,
       referrals,
@@ -4578,25 +4543,25 @@ export function createApp() {
 
     try {
       const db = getFirestoreDb();
-      let records: AsaasBuyerRecord[] = [];
+      let records: BuyerRecord[] = [];
       let source: 'firestore' | 'memory' = 'memory';
 
       if (db) {
         source = 'firestore';
         try {
           const snap = await db
-            .collection(ASAAS_BUYERS_COLLECTION)
+            .collection(MERCADOPAGO_BUYERS_COLLECTION)
             .orderBy('timestamps.createdAt', 'desc')
             .limit(200)
             .get();
-          records = snap.docs.map((d) => d.data() as AsaasBuyerRecord);
+          records = snap.docs.map((d) => d.data() as BuyerRecord);
         } catch (err) {
           console.warn('Firestore buyers query failed; using memory cache:', extractReadableError(err));
           source = 'memory';
-          records = Array.from(asaasBuyersFallbackMap.values());
+          records = Array.from(buyersFallbackMap.values());
         }
       } else {
-        records = Array.from(asaasBuyersFallbackMap.values());
+        records = Array.from(buyersFallbackMap.values());
       }
 
       if (source === 'memory') {
@@ -4636,7 +4601,7 @@ export function createApp() {
     }
 
     try {
-      const record = await getAsaasBuyerDoc(paymentId);
+      const record = await getBuyerDoc(paymentId);
       if (!record) {
         res.status(404).json({error: 'Comprador não encontrado.'});
         return;
@@ -4667,11 +4632,16 @@ export function createApp() {
       Boolean(expectedAdmin) &&
       Boolean(providedAdmin) &&
       timingSafeStringEqual(providedAdmin, expectedAdmin);
+    // Em localhost (dev) o Modo Teste é liberado automaticamente, sem exigir ADMIN_TOKEN.
+    const localDevBypass = !isProd && isLocalhostRequest(req);
+    const requiresAdminToken = localDevBypass ? false : Boolean(expectedAdmin) || isProd;
 
     if (!isAuthenticated) {
       res.json({
         debugActive: true,
-        requiresAdminToken: Boolean(expectedAdmin) || isProd,
+        requiresAdminToken,
+        autoDebug: localDevBypass,
+        isLocalhost: localDevBypass,
         authenticated: false,
         environment: isProd ? 'production' : 'development',
       });
@@ -4682,13 +4652,13 @@ export function createApp() {
       GEMINI_API_KEY: getConfiguredApiKeys().length > 0,
       SECRET: hasEnv('SECRET'),
       ADMIN_TOKEN: hasEnv('ADMIN_TOKEN'),
-      ASAAS_API_KEY: hasEnv('ASAAS_API_KEY'),
-      ASAAS_WEBHOOK_TOKEN: hasEnv('ASAAS_WEBHOOK_TOKEN'),
-      ASAAS_LINK_15S: hasEnv('ASAAS_LINK_15S'),
-      ASAAS_LINK_30S: hasEnv('ASAAS_LINK_30S'),
-      ASAAS_LINK_60S: hasEnv('ASAAS_LINK_60S'),
-      ASAAS_LINK_FAMILIA: hasEnv('ASAAS_LINK_FAMILIA'),
-      ASAAS_LINK_AUDIO: hasEnv('ASAAS_LINK_AUDIO'),
+      MERCADOPAGO_ACCESS_TOKEN: hasEnv('MERCADOPAGO_ACCESS_TOKEN'),
+      MERCADOPAGO_WEBHOOK_SECRET: hasEnv('MERCADOPAGO_WEBHOOK_SECRET'),
+      MERCADOPAGO_LINK_15S: hasEnv('MERCADOPAGO_LINK_15S'),
+      MERCADOPAGO_LINK_30S: hasEnv('MERCADOPAGO_LINK_30S'),
+      MERCADOPAGO_LINK_60S: hasEnv('MERCADOPAGO_LINK_60S'),
+      MERCADOPAGO_LINK_FAMILIA: hasEnv('MERCADOPAGO_LINK_FAMILIA'),
+      MERCADOPAGO_LINK_AUDIO: hasEnv('MERCADOPAGO_LINK_AUDIO'),
       FIREBASE_SERVICE_ACCOUNT_JSON: Boolean(getFirestoreDb()) || hasEnv('FIREBASE_SERVICE_ACCOUNT_JSON'),
       RESEND_API_KEY: hasEnv('RESEND_API_KEY'),
       OWNER_EMAIL: hasEnv('OWNER_EMAIL'),
@@ -4700,7 +4670,9 @@ export function createApp() {
 
     res.json({
       debugActive: true,
-      requiresAdminToken: Boolean(expectedAdmin) || isProd,
+      requiresAdminToken,
+      autoDebug: localDevBypass,
+      isLocalhost: localDevBypass,
       authenticated: true,
       environment: isProd ? 'production' : 'development',
       missingEnvVars,
@@ -4715,28 +4687,33 @@ export function createApp() {
     const providedQueryToken =
       typeof req.query.adminToken === 'string' ? req.query.adminToken.trim() : '';
 
-    if (expectedAdmin) {
-      const headerMatch =
-        Boolean(providedHeader) && timingSafeStringEqual(providedHeader, expectedAdmin);
-      const queryMatch =
-        hasQueryDebug &&
-        Boolean(providedQueryToken) &&
-        timingSafeStringEqual(providedQueryToken, expectedAdmin);
+    // Em localhost (dev) o Modo Teste é liberado automaticamente, sem exigir ADMIN_TOKEN.
+    const localDevBypass = !isProd && isLocalhostRequest(req);
 
-      if (!headerMatch && !queryMatch) {
+    if (!localDevBypass) {
+      if (expectedAdmin) {
+        const headerMatch =
+          Boolean(providedHeader) && timingSafeStringEqual(providedHeader, expectedAdmin);
+        const queryMatch =
+          hasQueryDebug &&
+          Boolean(providedQueryToken) &&
+          timingSafeStringEqual(providedQueryToken, expectedAdmin);
+
+        if (!headerMatch && !queryMatch) {
+          res.status(401).json({
+            error: 'Token de administrador (ADMIN_TOKEN) ausente ou inválido.',
+            requiresAdminToken: true,
+          });
+          return;
+        }
+      } else if (isProd) {
         res.status(401).json({
-          error: 'Token de administrador (ADMIN_TOKEN) ausente ou inválido.',
+          error:
+            'ADMIN_TOKEN não configurado no servidor. Defina ADMIN_TOKEN nas variáveis de ambiente para liberar o Modo Teste fora do desenvolvimento.',
           requiresAdminToken: true,
         });
         return;
       }
-    } else if (isProd) {
-      res.status(401).json({
-        error:
-          'ADMIN_TOKEN não configurado no servidor. Defina ADMIN_TOKEN nas variáveis de ambiente para liberar o Modo Teste fora do desenvolvimento.',
-        requiresAdminToken: true,
-      });
-      return;
     }
 
     const now = Date.now();
@@ -4923,7 +4900,7 @@ export function createApp() {
           source === 'audio-bank'
             ? 'audio-bank'
             : audioBase64
-              ? 'gemini-tts'
+              ? 'elevenlabs'
               : 'browser',
         mimeType: audioMimeType,
         model: ttsModel,
@@ -5287,7 +5264,7 @@ Instruções para farewellText (ATO 3 — despedida final curta, OBRIGATORIAMENT
             audioBase64: cachedBank.audioBase64,
             audioMimeType: cachedBank.audioMimeType,
             useBrowserFallback: false,
-            voiceSource: 'gemini-tts',
+            voiceSource: 'elevenlabs',
             resolvedText: cachedBank.text,
           };
         }
@@ -5305,6 +5282,10 @@ Instruções para farewellText (ATO 3 — despedida final curta, OBRIGATORIAMENT
             audioMimeType: genRes.audioMimeType,
             text: greetingText,
           });
+          // Nome novo gerado localmente: persiste em public/audio/bank/ (próximas chamadas = 0 TTS)
+          if (callCount === 1 && genRes.audioMimeType === 'audio/wav') {
+            saveGeneratedGreetingToBank(childName, genRes.audioBase64);
+          }
           return {
             audioBase64: genRes.audioBase64,
             audioMimeType: genRes.audioMimeType,
@@ -5358,23 +5339,78 @@ Instruções para farewellText (ATO 3 — despedida final curta, OBRIGATORIAMENT
           return cachedBridge;
         }
 
+        // Cache em disco por hash do texto: chamadas repetidas = 0 créditos de TTS
+        const bridgeHash = hashBridgeText(bridgeText);
+        const diskCached = readBridgeDiskCache(bridgeHash);
+        if (diskCached) {
+          const cachedResult: CachedBridge = {
+            bridgeText,
+            bridgeAudioBase64: diskCached.audioBase64,
+            bridgeAudioMimeType: diskCached.audioMimeType,
+            useBrowserFallback: false,
+            voiceSource: 'disk-cache',
+          };
+          setLimitedCache(bridgeCache, bridgeCacheKey, cachedResult);
+          console.info(
+            `[Bridge Cache] Hit em disco (bridge_${bridgeHash}.wav) — 0 créditos de TTS.`
+          );
+          return cachedResult;
+        }
+
         // Só escalona 400ms se Ato 1 também precisar de TTS ao vivo
         if (!hasBankGreeting) {
           await abortableSleep(400, routeAbortController.signal);
         }
-        // T9 #3: 30s/60s/familia fazem 1 TTS apenas no bridge (elogio + conselho + pergunta do presente)
-        const synthBridge = await synthesizeSantaVoice(
-          bridgeText,
-          undefined,
-          undefined,
+        // T9 #3: 30s/60s/familia fazem 1 TTS apenas no bridge (elogio + conselho + pergunta do presente).
+        // Timeout curto de 4s (BRIDGE_TTS_TIMEOUT_MS) com fallback IMEDIATO para ponte_generica.wav.
+        const bridgeTtsController = new AbortController();
+        const unlinkBridgeAbort = linkAbortSignal(
           routeAbortController.signal,
-          hasBankGreeting ? 0 : 1
+          bridgeTtsController
         );
+        let synthBridge: Awaited<ReturnType<typeof synthesizeSantaVoice>>;
+        try {
+          synthBridge = await withTimeoutRace(
+            synthesizeSantaVoice(
+              bridgeText,
+              undefined,
+              undefined,
+              bridgeTtsController.signal,
+              hasBankGreeting ? 0 : 1
+            ),
+            BRIDGE_TTS_TIMEOUT_MS,
+            'synthesizeSantaVoice(bridge 4s)',
+            () => bridgeTtsController.abort()
+          );
+        } catch (err) {
+          if (!routeAbortController.signal.aborted) {
+            console.warn(
+              `[Bridge TTS] Timeout/erro em ${BRIDGE_TTS_TIMEOUT_MS}ms; fallback imediato para ponte_generica.wav:`,
+              extractReadableError(err)
+            );
+          }
+          synthBridge = {
+            audioBase64: null,
+            audioMimeType: null,
+            useBrowserFallback: true,
+            voiceUsed: '',
+            modelUsed: '',
+            voiceSource: 'browser',
+            ttsError: extractReadableError(err),
+          };
+        } finally {
+          unlinkBridgeAbort();
+        }
 
         let finalAudioBase64 = synthBridge.audioBase64;
         let finalAudioMimeType = synthBridge.audioMimeType;
         const finalUseBrowserFallback = false;
         let finalVoiceSource: string = synthBridge.voiceSource;
+
+        // Cacheia em disco o áudio REAL gerado por TTS (por hash do texto) para economizar créditos
+        if (finalAudioBase64 && !routeAbortController.signal.aborted) {
+          writeBridgeDiskCache(bridgeHash, finalAudioBase64);
+        }
 
         // Se TTS do bridge falhar/429 -> fallback ponte_generica.wav; se ausente -> síntese genérica 2000ms
         if (!finalAudioBase64 && !routeAbortController.signal.aborted) {
@@ -5766,11 +5802,11 @@ REGRAS OBRIGATÓRIAS:
         done: false,
       });
 
-      // Generate natural Santa voice via Gemini Flash Lite TTS (bucket separado e menor latência)
+      // Voz natural do Papai Noel via ElevenLabs Flash (menor latência para respostas ao vivo)
       const audio = await synthesizeSantaVoice(
         replyText,
         undefined,
-        'gemini-3.8-flash-lite-tts',
+        DEFAULT_ELEVENLABS_FALLBACK_MODEL,
         routeAbortController.signal
       );
 
@@ -5971,11 +6007,11 @@ REGRAS OBRIGATÓRIAS:
         return;
       }
 
-      // T9 #5: Plano audio mantém 1 TTS personalizado; em 429 retry 1x (via withKeyRotationRetry maxAttempts=2) e depois fallback do banco
+      // T9 #5: Plano audio mantém 1 TTS personalizado (ElevenLabs com retry + fallback de modelo) e depois fallback do banco
       const synth = await synthesizeSantaVoice(
         audioText,
         undefined,
-        DEFAULT_GEMINI_TTS_MODEL,
+        undefined,
         routeAbortController.signal,
         0
       );

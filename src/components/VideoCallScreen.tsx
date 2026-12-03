@@ -13,6 +13,7 @@ import {CallConfig, ChatTurn, PLANS, PreparedCallMedia, SantaVideoState} from '.
 import {
   isSantaAudioPlaying,
   playSantaAudio,
+  setSantaMouthListener,
   stopCurrentSantaVoice,
   stopSantaAudioWithFade,
 } from '../utils/audioEngine';
@@ -38,6 +39,16 @@ const SPEECH_ENTER_TALKING_THRESHOLD = 0.08;
 const SPEECH_EXIT_LISTENING_THRESHOLD = 0.03;
 const SPEECH_HOLD_MS = 400;
 const MIC_HOLD_MAX_MS = 10000;
+
+// Sincronia dos atos pela duração real do áudio
+const HELLO_TO_TALKING_MS = 5800; // hello -> talking em 5,8s contados do início do clipe hello
+const GREETING_START_DELAY_MS = 400; // áudio greeting inicia 0,4s após o clipe hello começar
+const HELLO_CLIP_FALLBACK_MS = 5040; // duração do santa-hello.mp4 (usada se o metadata ainda não carregou)
+const ACT_GAP_MS = 300; // respiro entre o fim de um ato e o início do próximo
+const FAREWELL_FADE_MS = 250; // fade-out de qualquer áudio ativo antes da despedida
+const FAREWELL_HARD_GRACE_MS = 6000; // teto de segurança após o fim do relógio (se um onEnd nunca chegar)
+const POST_FAREWELL_LISTENING_MS = 800; // listening em movimento por 0,8s após o farewell, antes do call-end
+const VIDEO_CANPLAY_TIMEOUT_MS = 3500; // teto de espera pelo 1º frame decodificado (readyState >= 3)
 
 const SANTA_VIDEO_SOURCES: Record<SantaVideoState, string> = {
   hello: '/videos/santa-hello.mp4',
@@ -211,6 +222,82 @@ function formatTimer(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+// Zero tela preta: resolve quando o vídeo já tem o 1º frame decodificado
+// (readyState >= 3 = HAVE_FUTURE_DATA / canplay). Se o elemento já estiver pronto,
+// resolve na hora; caso contrário aguarda canplay/loadeddata com um teto de segurança
+// para nunca travar o fluxo caso o evento não chegue (ex.: WebView exótico).
+function waitForVideoCanPlay(
+  el: HTMLVideoElement | null,
+  timeoutMs = VIDEO_CANPLAY_TIMEOUT_MS
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (!el || el.readyState >= 3) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    let timer: number | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      el.removeEventListener('canplay', finish);
+      el.removeEventListener('canplaythrough', finish);
+      el.removeEventListener('loadeddata', finish);
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      resolve();
+    };
+    el.addEventListener('canplay', finish, {once: true});
+    el.addEventListener('canplaythrough', finish, {once: true});
+    el.addEventListener('loadeddata', finish, {once: true});
+    timer = window.setTimeout(finish, timeoutMs);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Instrumentação de sincronia (usada pelo teste automatizado com Playwright).
+// Registra, com timestamp em ms, cada troca de clipe (hello/talking/listening/
+// goodbye), início/fim de cada áudio e o início/fim da chamada. Os eventos ficam
+// em window.__SANTA_SYNC_LOG__ E em console.log no formato:
+//   [SYNC] <tipo>|<detalhe>|rel=<ms desde o início>|t=<epoch ms>
+// ---------------------------------------------------------------------------
+type SantaSyncEventType =
+  | 'call-start'
+  | 'call-end'
+  | 'clip'
+  | 'phase'
+  | 'audio-start'
+  | 'audio-end';
+
+interface SantaSyncLogEntry {
+  t: number;
+  rel: number;
+  type: SantaSyncEventType;
+  detail: string;
+}
+
+function pushSyncLog(type: SantaSyncEventType, detail = ''): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as {
+    __SANTA_SYNC_LOG__?: SantaSyncLogEntry[];
+    __SANTA_SYNC_ORIGIN__?: number;
+  };
+  const now = Date.now();
+  if (type === 'call-start' || !w.__SANTA_SYNC_ORIGIN__) {
+    w.__SANTA_SYNC_ORIGIN__ = now;
+  }
+  const rel = now - (w.__SANTA_SYNC_ORIGIN__ || now);
+  const entry: SantaSyncLogEntry = {t: now, rel, type, detail};
+  if (!Array.isArray(w.__SANTA_SYNC_LOG__)) {
+    w.__SANTA_SYNC_LOG__ = [];
+  }
+  w.__SANTA_SYNC_LOG__.push(entry);
+  // eslint-disable-next-line no-console
+  console.log(`[SYNC] ${type}|${detail}|rel=${rel}|t=${now}`);
+}
+
 function getFallbackFarewell(farewellType: CallConfig['farewellType'], childName: string): string {
   const name = childName.trim() || 'meu bem';
   switch (farewellType) {
@@ -258,11 +345,12 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 }) => {
   const plan = PLANS.find((p) => p.id === config.planId) || PLANS[2];
   const farewellThresholdSeconds = config.planId === '15s' ? 3 : 6;
-  const listeningIdleCapMs = plan.interactive ? 8000 : 2000;
+  // Espera de escuta curta: no máximo ~4,5s (interativo) antes de o Papai Noel continuar falando.
+  const listeningIdleCapMs = plan.interactive ? 4500 : 3000;
 
   const [callPhase, setCallPhase] = useState<CallPhase>('waiting-greeting');
   const [timeLeft, setTimeLeft] = useState<number>(plan.durationSeconds);
-  const [videoState, setVideoState] = useState<SantaVideoState>('hello');
+  const [videoState, setVideoStateRaw] = useState<SantaVideoState>('hello');
   const [helloVideoFailed, setHelloVideoFailed] = useState<boolean>(false);
   const helloVideoFailedRef = useRef<boolean>(false);
   const [isAudioPlaying, setIsAudioPlaying] = useState<boolean>(false);
@@ -280,13 +368,15 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [farewellAudioEnded, setFarewellAudioEnded] = useState(false);
   const [isFarewellFrozen, setIsFarewellFrozen] = useState(false);
+  // Fim sem congelamento: após o farewell, mostra 'listening' em movimento por ~0,8s antes do call-end
+  const [postFarewellListening, setPostFarewellListening] = useState(false);
   const [showSpeakCloserHint, setShowSpeakCloserHint] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
 
   const [activeBuffer, setActiveBuffer] = useState<'A' | 'B'>('A');
   const [slotASrc, setSlotASrc] = useState<string>(SANTA_VIDEO_SOURCES.hello);
   const [slotBSrc, setSlotBSrc] = useState<string>(SANTA_VIDEO_SOURCES.goodbye);
-  const [transitionDurationMs, setTransitionDurationMs] = useState<number>(700);
+  const [transitionDurationMs, setTransitionDurationMs] = useState<number>(400);
   const [eagerVideoProgress, setEagerVideoProgress] = useState<number>(0);
   const [eagerVideosReady, setEagerVideosReady] = useState<boolean>(false);
 
@@ -315,6 +405,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 
   const callPhaseRef = useRef<CallPhase>('waiting-greeting');
   const helloStartedRef = useRef(false);
+  const helloStartedAtMsRef = useRef<number>(0);
+  const lastSantaAudioEndedAtMsRef = useRef<number>(0);
   const greetingStartedRef = useRef(false);
   const hasFirstAudioPlayedRef = useRef(false);
   const act1AudioEndedRef = useRef(false);
@@ -377,11 +469,33 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   );
   const prepareErrorRef = useRef<string | null>(prepareError ?? null);
   const callStartMsRef = useRef<number>(Date.now());
+  const callStartCommittedRef = useRef<boolean>(false);
+  const postFarewellListeningRef = useRef<boolean>(false);
   const pausedElapsedMsRef = useRef<number>(0);
   const lastCameraRequestAtRef = useRef<number>(0);
   const startWebSpeechListeningRef = useRef<() => void>(() => undefined);
+  // Refs para o gate de boca: o Papai Noel continua falando naturalmente após a espera de escuta.
+  const triggerBridgePhaseRef = useRef<() => void>(() => undefined);
+  const playConversationIdleNudgeRef = useRef<() => void>(() => undefined);
+  const conversationNudgeCountRef = useRef<number>(0);
+  const conversationNudgeIdxRef = useRef<number>(0);
   const prevPiPSampleRef = useRef<Uint8ClampedArray | null>(null);
   const motionlessSecondsRef = useRef<number>(0);
+
+  // Trava definitiva do farewell: depois que a despedida dispara (ou a chamada termina),
+  // NENHUM caminho de código consegue sair de santa-goodbye.mp4 (talking/listening/hello).
+  // Os resets de nova chamada zeram farewellTriggeredRef/callPhaseRef ANTES de pedir 'hello'.
+  const setVideoState = useCallback((next: SantaVideoState) => {
+    if (
+      (farewellTriggeredRef.current ||
+        callPhaseRef.current === 'farewell' ||
+        callPhaseRef.current === 'ending') &&
+      next !== 'goodbye'
+    ) {
+      return;
+    }
+    setVideoStateRaw(next);
+  }, []);
 
   useEffect(() => {
     preparedMediaRef.current = preparedMedia as PreparedCallMediaWithActs | null;
@@ -724,6 +838,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
   }, []);
 
   const setAudioPlayingState = useCallback((playing: boolean) => {
+    if (!playing && isAudioPlayingRef.current) {
+      lastSantaAudioEndedAtMsRef.current = Date.now();
+    }
     isAudioPlayingRef.current = playing;
     if (mountedRef.current) {
       setIsAudioPlaying(playing);
@@ -826,15 +943,25 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       ) {
         return;
       }
-      // TASK 4.3: após teto de listening (2s não-interativo / 8s interativo), crossfade para talking loop (sorriso idle)
-      setVideoState('talking');
+      // Gate de boca: o clipe 'talking' (boca mexendo) só aparece com áudio saindo.
+      // Nas pausas mantemos 'listening' e, para o Papai Noel não ficar em silêncio,
+      // ele continua falando naturalmente: Ato 2 (elogio+conselho) se ainda não falou,
+      // ou uma retomada curta do banco (reply_fallback) nos planos interativos.
+      setVideoState('listening');
+      if (!bridgeTriggeredRef.current && config.planId !== '15s') {
+        triggerBridgePhaseRef.current();
+      } else if (plan.interactive) {
+        playConversationIdleNudgeRef.current();
+      }
     }, listeningIdleCapMs);
-  }, [clearListeningIdleCapTimeout, listeningIdleCapMs]);
+  }, [clearListeningIdleCapTimeout, config.planId, listeningIdleCapMs, plan.interactive]);
 
   const awaitHelloVideoPlay = useCallback(async () => {
     if (helloVideoFailedRef.current) return;
     const activeEl = activeBufferRef.current === 'A' ? videoARef.current : videoBRef.current;
     if (!activeEl) return;
+    // Zero tela preta: só libera o greeting depois do 1º frame decodificado (readyState >= 3)
+    await waitForVideoCanPlay(activeEl);
     try {
       activeEl.currentTime = 0;
     } catch {
@@ -849,6 +976,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       ]);
     } catch {
       // Ignore play race failures
+    }
+    // Âncora t=0 do clipe hello: base para o greeting (0,4s) e a troca para talking (5,8s)
+    if (helloStartedAtMsRef.current === 0) {
+      helloStartedAtMsRef.current = Date.now();
     }
   }, []);
 
@@ -963,13 +1094,20 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     act2AudioEndedAtMsRef.current = 0;
     act2AudioStartedAtMsRef.current = 0;
     act2DurationMsRef.current = 0;
+    conversationNudgeCountRef.current = 0;
+    conversationNudgeIdxRef.current = 0;
     if (mountedRef.current) {
       setHasFirstAudioPlayed(false);
       setFarewellAudioEnded(false);
       setIsFarewellFrozen(false);
+      setPostFarewellListening(false);
       setMicLevel(0);
     }
     setAudioPlayingState(false);
+    helloStartedAtMsRef.current = 0;
+    callStartCommittedRef.current = false;
+    postFarewellListeningRef.current = false;
+    lastSantaAudioEndedAtMsRef.current = 0;
     resetSpeechGate();
     isSendingReplyRef.current = false;
     stopSpeechRecognition();
@@ -994,9 +1132,10 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     callEndedCalledRef.current = true;
     callPhaseRef.current = 'ending';
     setCallPhase('ending');
+    pushSyncLog('call-end', plan.id);
     cleanupAllDevices();
     onCallEnded();
-  }, [cleanupAllDevices, onCallEnded]);
+  }, [cleanupAllDevices, onCallEnded, plan.id]);
 
   const scheduleAutoSpeechListening = useCallback(() => {
     if (
@@ -1061,12 +1200,16 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     });
   }, []);
 
+  // Fim sem congelamento: depois do farewell (postFarewellListening) o clipe vira
+  // 'listening' em movimento por ~0,8s, sobrepondo o travamento em 'goodbye'.
   const effectiveVideoState: SantaVideoState =
-    farewellTriggeredRef.current || callPhase === 'farewell' || callPhase === 'ending'
-      ? 'goodbye'
-      : videoState === 'hello' && helloVideoFailed
-        ? 'talking'
-        : videoState;
+    postFarewellListening && callPhase !== 'ending'
+      ? 'listening'
+      : farewellTriggeredRef.current || callPhase === 'farewell' || callPhase === 'ending'
+        ? 'goodbye'
+        : videoState === 'hello' && helloVideoFailed
+          ? 'talking'
+          : videoState;
   const resolvedHelloSrc = videoBlobUrlsRef.current.hello || SANTA_VIDEO_SOURCES.hello;
   const resolvedGoodbyeSrc = videoBlobUrlsRef.current.goodbye || SANTA_VIDEO_SOURCES.goodbye;
   const desiredVideoSrc =
@@ -1084,10 +1227,25 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     }
   }, [effectiveVideoState, isCallActive]);
 
+  // Log de sincronia: registra cada troca de clipe (hello/talking/listening/goodbye).
+  useEffect(() => {
+    if (!isCallActive) return;
+    pushSyncLog('clip', effectiveVideoState);
+  }, [effectiveVideoState, isCallActive]);
+
   // TASK T5: Self-crossfade suave de 300ms no loop do próprio clipe (evita salto seco no fim do loop)
   const triggerLoopSelfCrossfade = useCallback(
     (sourceUrl: string) => {
       if (!isCallActive || isFarewellFrozen || !mountedRef.current) return;
+      // Farewell = 1 único clipe: nunca reinicia (loop) o aceno de despedida; ao acabar o clipe
+      // o vídeo segura o último frame até o onEnd do áudio.
+      if (
+        farewellTriggeredRef.current ||
+        callPhaseRef.current === 'farewell' ||
+        callPhaseRef.current === 'ending'
+      ) {
+        return;
+      }
       const now = Date.now();
       if (now - lastLoopSwapAtRef.current < 800) return;
       lastLoopSwapAtRef.current = now;
@@ -1124,13 +1282,13 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     [effectiveVideoState, isCallActive, isFarewellFrozen]
   );
 
-  // TASK 2.5, 5.6 & T5: Controlador de crossfade A/B de 700ms com scale 1.03->1.0 sem afetar o áudio
+  // TASK 2.5, 5.6 & T5: Controlador de crossfade A/B de 400ms com scale 1.03->1.0 sem afetar o áudio
   useEffect(() => {
     if (!isCallActive) {
       transitionTokenRef.current += 1;
       activeBufferRef.current = 'A';
       setActiveBuffer('A');
-      setTransitionDurationMs(700);
+      setTransitionDurationMs(400);
       slotASrcRef.current = resolvedHelloSrc;
       slotBSrcRef.current = resolvedGoodbyeSrc;
       setSlotASrc(resolvedHelloSrc);
@@ -1157,7 +1315,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 
     const nextBuf: 'A' | 'B' = currentBuf === 'A' ? 'B' : 'A';
     const token = ++transitionTokenRef.current;
-    setTransitionDurationMs(700);
+    // Entrada no goodbye usa o fade de 250ms; demais trocas mantêm o crossfade de 400ms
+    setTransitionDurationMs(effectiveVideoState === 'goodbye' ? FAREWELL_FADE_MS : 400);
 
     if (nextBuf === 'A') {
       slotASrcRef.current = desiredVideoSrc;
@@ -1203,7 +1362,11 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       }
       boundEl = nextEl;
       nextEl.playbackRate = targetRate;
-      if (effectiveVideoState === 'hello' || effectiveVideoState === 'goodbye') {
+      if (
+        effectiveVideoState === 'hello' ||
+        effectiveVideoState === 'goodbye' ||
+        postFarewellListeningRef.current
+      ) {
         try {
           nextEl.currentTime = 0;
         } catch {
@@ -1277,6 +1440,30 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     [updateVideoStateSafe]
   );
 
+  // Boca guiada pelo SOM REAL: o audioEngine analisa o AudioBuffer (RMS em janelas de
+  // 20ms) e avisa quando abrir/fechar a boca, agendado pelos tempos do audioCtx.
+  const handleSantaMouthChange = useCallback(
+    (talking: boolean) => {
+      isGateTalkingRef.current = talking;
+      if (
+        !mountedRef.current ||
+        farewellTriggeredRef.current ||
+        callPhaseRef.current !== 'conversation'
+      ) {
+        return;
+      }
+      updateVideoStateSafe(talking ? 'talking' : 'listening');
+    },
+    [updateVideoStateSafe]
+  );
+
+  useEffect(() => {
+    setSantaMouthListener(handleSantaMouthChange);
+    return () => {
+      setSantaMouthListener(null);
+    };
+  }, [handleSantaMouthChange]);
+
   const beginHelloPhase = useCallback(() => {
     if (
       helloStartedRef.current ||
@@ -1296,8 +1483,15 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     callPhaseRef.current = 'hello';
     setCallPhase('hello');
     setVideoState('hello');
+    if (helloStartedAtMsRef.current === 0) {
+      helloStartedAtMsRef.current = Date.now();
+    }
 
-    // TASK 4.3: clip hello em loop durante a saudação com teto de 6000ms, depois crossfade para talking
+    // TASK 4.3: clip hello (aceno de 5,04 s) fica em loop (self-crossfade) durante TODO o greeting.
+    // Sai do hello no onEnd do áudio do Ato 1 ou, no máximo, aos 5,8s (HELLO_TO_TALKING_MS)
+    // contados do início do clipe hello - nunca em um tempo fixo menor que corte o aceno no meio.
+    const elapsedSinceHelloMs = Date.now() - helloStartedAtMsRef.current;
+    const helloToTalkingDelayMs = Math.max(0, HELLO_TO_TALKING_MS - elapsedSinceHelloMs);
     helloTimeoutRef.current = window.setTimeout(() => {
       helloTimeoutRef.current = null;
       if (
@@ -1317,8 +1511,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         updateVideoStateSafe('listening');
         schedulePostAudioListeningToIdle();
       }
-    }, 6000);
-  }, [schedulePostAudioListeningToIdle, updateVideoStateSafe]);
+    }, helloToTalkingDelayMs);
+  }, [schedulePostAudioListeningToIdle, setVideoState, updateVideoStateSafe]);
 
   const triggerBridgePhase = useCallback(async () => {
     if (
@@ -1382,6 +1576,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       queueIfPlaying: true,
       onStart: (meta) => {
         if (farewellTriggeredRef.current || !mountedRef.current) return;
+        pushSyncLog('audio-start', `bridge:${meta?.durationMs ?? 0}`);
         act2AudioStartedAtMsRef.current = Date.now();
         act2DurationMsRef.current = meta?.durationMs ?? 0;
         clearListeningIdleCapTimeout();
@@ -1398,6 +1593,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       onEnd: () => {
         act2AudioEndedRef.current = true;
         act2AudioEndedAtMsRef.current = Date.now();
+        pushSyncLog('audio-end', 'bridge');
         setAudioPlayingState(false);
         resetSpeechGate();
         if (
@@ -1427,14 +1623,22 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     updateVideoStateSafe,
   ]);
 
+  // Mantém o ref sempre atualizado para o gate de escuta poder disparar o Ato 2 (bridge).
+  useEffect(() => {
+    triggerBridgePhaseRef.current = () => {
+      void triggerBridgePhase();
+    };
+  }, [triggerBridgePhase]);
+
   const triggerFarewellPhase = useCallback(async () => {
     clearListeningIdleCapTimeout();
     clearSpeechNoResultTimers();
     // TASK 5.3: Ao entrar em 'farewell', travar vídeo em santa-goodbye.mp4 até fim da chamada
     setVideoState('goodbye');
 
-    // TASK 5.1 & T2: Se houver áudio tocando ao entrar no farewell, faz fade-out 250ms antes do farewell
-    await stopSantaAudioWithFade(250);
+    // TASK 5.1 & T2: o gate do relógio já espera a fala terminar; este fade-out de 250ms só age
+    // no caso raro do teto de segurança (nunca corta palavra no fluxo normal)
+    await stopSantaAudioWithFade(FAREWELL_FADE_MS);
     setAudioPlayingState(false);
     resetSpeechGate();
 
@@ -1530,25 +1734,38 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         window.clearTimeout(safetyEndTimeoutRef.current);
         safetyEndTimeoutRef.current = null;
       }
-      // TASK T2 & 5.3: video.pause() (freeze último frame) + badge "Feliz Natal!" apenas no onEnd do farewell
-      freezeFarewellLastFrame();
+      // Fim sem congelamento: NÃO pausa o último frame. Após o farewell, volta para
+      // 'listening' em movimento por POST_FAREWELL_LISTENING_MS (0,8s) e só então
+      // encerra (call-end). O badge "Feliz Natal!" continua aparecendo.
+      farewellAudioFinishedRef.current = true;
+      postFarewellListeningRef.current = true;
+      if (mountedRef.current) {
+        setFarewellAudioEnded(true);
+        setPostFarewellListening(true);
+        setIsFarewellFrozen(false);
+      }
       if (farewellPostEndTimeoutRef.current !== null) {
         window.clearTimeout(farewellPostEndTimeoutRef.current);
       }
+      // Encerra após o curto trecho de 'listening' em movimento (sem frame congelado)
       farewellPostEndTimeoutRef.current = window.setTimeout(() => {
         farewellPostEndTimeoutRef.current = null;
         finishCallSafely();
-      }, 900);
+      }, POST_FAREWELL_LISTENING_MS);
     };
 
     // Segurança máxima se algum navegador mobile não disparar onEnd da despedida
-    if (safetyEndTimeoutRef.current !== null) {
-      window.clearTimeout(safetyEndTimeoutRef.current);
-    }
-    safetyEndTimeoutRef.current = window.setTimeout(() => {
-      safetyEndTimeoutRef.current = null;
-      completeFarewellOnEnd();
-    }, 10500);
+    // (reajustada para duração real + folga assim que o áudio inicia)
+    const armFarewellSafetyTimeout = (ms: number) => {
+      if (safetyEndTimeoutRef.current !== null) {
+        window.clearTimeout(safetyEndTimeoutRef.current);
+      }
+      safetyEndTimeoutRef.current = window.setTimeout(() => {
+        safetyEndTimeoutRef.current = null;
+        completeFarewellOnEnd();
+      }, ms);
+    };
+    armFarewellSafetyTimeout(10500);
 
     clearStatusNotice();
     await playSantaAudio({
@@ -1558,11 +1775,16 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       useBrowserFallback: false,
       disableBrowserFallback: true,
       queueIfPlaying: true,
-      onStart: () => {
+      onStart: (meta) => {
         setVideoState('goodbye');
         setAudioPlayingState(true);
+        pushSyncLog('audio-start', `farewell:${meta?.durationMs ?? 0}`);
+        if (meta?.durationMs && meta.durationMs > 0) {
+          armFarewellSafetyTimeout(Math.max(10500, meta.durationMs + 2500));
+        }
       },
       onEnd: () => {
+        pushSyncLog('audio-end', 'farewell');
         completeFarewellOnEnd();
       },
     });
@@ -1595,6 +1817,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       hasInteractiveTurnRef.current = true;
       isSendingReplyRef.current = true;
       setIsSendingReply(true);
+      conversationNudgeCountRef.current = 0;
       clearListeningIdleCapTimeout();
       clearSpeechNoResultTimers();
 
@@ -1655,6 +1878,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           queueIfPlaying: true,
           onStart: () => {
             if (isCallInterrupted()) return;
+            pushSyncLog('audio-start', 'reply');
             clearListeningIdleCapTimeout();
             clearSpeechNoResultTimers();
             speechSixSecRetryCountRef.current = 0;
@@ -1669,6 +1893,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           onEnd: () => {
             setAudioPlayingState(false);
             resetSpeechGate();
+            pushSyncLog('audio-end', 'reply');
             if (!isCallInterrupted()) {
               if (callPhaseRef.current === 'conversation') {
                 updateVideoStateSafe('listening');
@@ -1881,6 +2106,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             if (isCallInterrupted()) {
               return;
             }
+            pushSyncLog('audio-start', 'reply');
             clearListeningIdleCapTimeout();
             clearSpeechNoResultTimers();
             speechSixSecRetryCountRef.current = 0;
@@ -1895,6 +2121,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           onEnd: () => {
             setAudioPlayingState(false);
             resetSpeechGate();
+            pushSyncLog('audio-end', 'reply');
             if (!isCallInterrupted()) {
               if (callPhaseRef.current === 'conversation') {
                 updateVideoStateSafe('listening');
@@ -1943,6 +2170,93 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       updateVideoStateSafe,
     ]
   );
+
+  // Retomada curta quando a criança fica em silêncio: o Papai Noel continua falando
+  // naturalmente (clip do banco reply_fallback_1/2) em vez de ficar 18s mudo.
+  const playConversationIdleNudge = useCallback(async () => {
+    if (
+      !plan.interactive ||
+      farewellTriggeredRef.current ||
+      callEndedCalledRef.current ||
+      callPhaseRef.current !== 'conversation' ||
+      isAudioPlayingRef.current ||
+      isHoldingMicRef.current ||
+      isSendingReplyRef.current ||
+      timeLeftRef.current <= farewellThresholdSeconds
+    ) {
+      return;
+    }
+    if (conversationNudgeCountRef.current >= 2) return;
+    conversationNudgeCountRef.current += 1;
+
+    const slot = (conversationNudgeIdxRef.current % 2) + 1;
+    conversationNudgeIdxRef.current += 1;
+    let clip = await fetchStaticBankClip([
+      {url: `/audio/bank/reply_fallback_${slot}.wav`, mimeType: 'audio/wav'},
+      {url: `/audio/bank/reply_fallback_${slot}.mp3`, mimeType: 'audio/mpeg'},
+    ]);
+    if (!clip) {
+      clip = await fetchStaticBankClip([
+        {url: '/audio/bank/ponte_generica.wav', mimeType: 'audio/wav'},
+        {url: '/audio/bank/ponte_generica.mp3', mimeType: 'audio/mpeg'},
+      ]);
+    }
+    if (!clip) return;
+    if (
+      farewellTriggeredRef.current ||
+      callEndedCalledRef.current ||
+      !mountedRef.current ||
+      isAudioPlayingRef.current ||
+      callPhaseRef.current !== 'conversation'
+    ) {
+      return;
+    }
+
+    clearStatusNotice();
+    await playSantaAudio({
+      audioBase64: clip.audioBase64,
+      audioMimeType: clip.audioMimeType,
+      fallbackText: '',
+      useBrowserFallback: false,
+      disableBrowserFallback: true,
+      queueIfPlaying: true,
+      onStart: () => {
+        if (farewellTriggeredRef.current || !mountedRef.current) return;
+        pushSyncLog('audio-start', 'nudge');
+        setAudioPlayingState(true);
+        lastAboveThresholdAtRef.current = performance.now();
+        isGateTalkingRef.current = true;
+        if (callPhaseRef.current === 'conversation') {
+          updateVideoStateSafe('talking');
+        }
+      },
+      onAudioVolume: syncConversationVideoByVolume,
+      onEnd: () => {
+        setAudioPlayingState(false);
+        resetSpeechGate();
+        pushSyncLog('audio-end', 'nudge');
+        if (!farewellTriggeredRef.current && callPhaseRef.current === 'conversation') {
+          updateVideoStateSafe('listening');
+          schedulePostAudioListeningToIdle();
+        }
+      },
+    });
+  }, [
+    clearStatusNotice,
+    farewellThresholdSeconds,
+    plan.interactive,
+    resetSpeechGate,
+    schedulePostAudioListeningToIdle,
+    setAudioPlayingState,
+    syncConversationVideoByVolume,
+    updateVideoStateSafe,
+  ]);
+
+  useEffect(() => {
+    playConversationIdleNudgeRef.current = () => {
+      void playConversationIdleNudge();
+    };
+  }, [playConversationIdleNudge]);
 
   const startWebSpeechListening = useCallback(() => {
     if (
@@ -2044,7 +2358,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       recognition.start();
       setIsSpeechListening(true);
 
-      // TASK 5.4: Se SpeechRecognition não retornar em 6s, mostrar dica "Fale pertinho do celular" e reiniciar 1x
+      // TASK 5.4: Se SpeechRecognition não retornar em 4,5s, mostrar dica "Fale pertinho do celular" e reiniciar 1x
       speechNoResultTimeoutRef.current = window.setTimeout(() => {
         speechNoResultTimeoutRef.current = null;
         if (
@@ -2089,7 +2403,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             }
           }, 80);
         }
-      }, 6000);
+      }, 4500);
     } catch {
       recognitionModeRef.current = null;
       recognitionRef.current = null;
@@ -2126,7 +2440,6 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       if (!mountedRef.current || callEndedCalledRef.current) return;
 
       const now = Date.now();
-      const elapsedMs = now - callStartMs;
       const remainingSeconds = Math.max(0, Math.ceil((callEndMs - now) / 1000));
 
       if (remainingSeconds !== timeLeftRef.current) {
@@ -2154,7 +2467,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         isAct1FinishedWithGap &&
         !isAudioPlayingRef.current
       ) {
-        const shouldTrigger30s = config.planId === '30s' && elapsedMs >= durationMs * 0.4;
+        // 30s: dispara o Ato 2 (elogio + conselho) assim que o Ato 1 termina, sem buraco mudo inicial.
+        const shouldTrigger30s = config.planId === '30s';
 
         const shouldTriggerInteractive =
           (config.planId === '60s' || config.planId === 'familia') &&
@@ -2169,23 +2483,33 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       }
 
       // ATO 3 (Farewell):
-      // TASK T2: piso T-3s (15s) / T-6s (demais), iniciando em max(T-6/T-3, fimAto2 + 300ms) com fade 250ms
-      const act2ExpectedEndMs =
-        act2AudioStartedAtMsRef.current > 0 && act2DurationMsRef.current > 0
-          ? act2AudioStartedAtMsRef.current + Math.min(act2DurationMsRef.current, 12000)
-          : 0;
-      const isAct2FinishedWithGap =
-        !bridgeTriggeredRef.current ||
-        (act2AudioEndedRef.current &&
-          now - act2AudioEndedAtMsRef.current >= 300 &&
-          (act2ExpectedEndMs === 0 || now >= act2ExpectedEndMs + 300)) ||
-        (act2AudioStartedAtMsRef.current > 0 &&
-          now - act2AudioStartedAtMsRef.current >= Math.max(4500, act2DurationMsRef.current + 1200));
+      // piso T-3s (15s) / T-6s (demais); dispara em max(piso, fim da última fala + 300ms).
+      // "Última fala" = Ato 1, Ato 2 (bridge) OU qualquer resposta interativa: o farewell NUNCA
+      // corta uma fala em andamento. Só o teto de segurança (FAREWELL_HARD_GRACE_MS após o fim
+      // do relógio) força a despedida caso algum onEnd nunca chegue.
+      const isActStale = (startedAtMs: number, durationMs: number) =>
+        startedAtMs > 0 && now - startedAtMs >= Math.max(4500, durationMs + 1500);
+      const isAct1Pending =
+        act1AudioStartedAtMsRef.current > 0 &&
+        !act1AudioEndedRef.current &&
+        !isActStale(act1AudioStartedAtMsRef.current, act1DurationMsRef.current);
+      const isAct2Pending =
+        bridgeTriggeredRef.current &&
+        !act2AudioEndedRef.current &&
+        !isActStale(act2AudioStartedAtMsRef.current, act2DurationMsRef.current);
+      const isSantaBusy = isAudioPlayingRef.current || isSantaAudioPlaying();
+      const msSinceLastSantaAudioEnd =
+        lastSantaAudioEndedAtMsRef.current > 0
+          ? now - lastSantaAudioEndedAtMsRef.current
+          : Number.POSITIVE_INFINITY;
+      const isSpeechSettled =
+        !isSantaBusy && !isAct1Pending && !isAct2Pending && msSinceLastSantaAudioEnd >= ACT_GAP_MS;
+      const isFarewellHardDeadlineReached = now >= callEndMs + FAREWELL_HARD_GRACE_MS;
 
       if (
         remainingSeconds <= farewellThresholdSeconds &&
         !farewellTriggeredRef.current &&
-        isAct2FinishedWithGap
+        (isSpeechSettled || isFarewellHardDeadlineReached)
       ) {
         farewellTriggeredRef.current = true;
         callPhaseRef.current = 'farewell';
@@ -2252,6 +2576,22 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     triggerFarewellPhase,
   ]);
 
+  // Zero tela preta: só inicia o cronômetro e emite o 'call-start' DEPOIS que o
+  // primeiro clipe do Papai Noel tiver o 1º frame decodificado (readyState >= 3),
+  // evitando contar o tempo de tela preta no relógio da chamada.
+  const beginCallClockAfterVideoReady = useCallback(async () => {
+    if (callStartCommittedRef.current) return;
+    callStartCommittedRef.current = true;
+    const el = activeBufferRef.current === 'A' ? videoARef.current : videoBRef.current;
+    await waitForVideoCanPlay(el);
+    if (!mountedRef.current || farewellTriggeredRef.current || callEndedCalledRef.current) {
+      return;
+    }
+    pushSyncLog('call-start', `${plan.id}:${plan.durationSeconds}s`);
+    callStartMsRef.current = Date.now() - pausedElapsedMsRef.current;
+    startWallClockTimer();
+  }, [plan.durationSeconds, plan.id, startWallClockTimer]);
+
   const playGenericBankGreetingClip = useCallback(
     async (
       genericClip: {audioBase64: string; audioMimeType: string; url: string},
@@ -2264,12 +2604,20 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       setGreetingError(null);
       clearStatusNotice();
       historyRef.current = [{role: 'santa', text: fallbackText}];
-      if (countdownIntervalRef.current === null) {
-        callStartMsRef.current = Date.now();
-        startWallClockTimer();
-      }
+      await beginCallClockAfterVideoReady();
 
       await awaitHelloVideoPlay();
+      if (!mountedRef.current || farewellTriggeredRef.current || callEndedCalledRef.current) {
+        return;
+      }
+      // Sincronia: greeting inicia 0,4s após o clipe hello começar
+      const elapsedSinceHelloMs = Date.now() - helloStartedAtMsRef.current;
+      const greetingDelayMs = Math.max(0, GREETING_START_DELAY_MS - elapsedSinceHelloMs);
+      if (greetingDelayMs > 0) {
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, greetingDelayMs);
+        });
+      }
       if (!mountedRef.current || farewellTriggeredRef.current || callEndedCalledRef.current) {
         return;
       }
@@ -2282,6 +2630,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         disableBrowserFallback: true,
         queueIfPlaying: true,
         onStart: (meta) => {
+          pushSyncLog('audio-start', `greeting:${meta?.durationMs ?? 0}`);
           act1AudioStartedAtMsRef.current = Date.now();
           act1DurationMsRef.current = meta?.durationMs ?? 0;
           hasFirstAudioPlayedRef.current = true;
@@ -2295,6 +2644,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         },
         onAudioVolume: syncConversationVideoByVolume,
         onEnd: () => {
+          pushSyncLog('audio-end', 'greeting');
           act1AudioEndedRef.current = true;
           act1AudioEndedAtMsRef.current = Date.now();
           setAudioPlayingState(false);
@@ -2324,13 +2674,13 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     },
     [
       awaitHelloVideoPlay,
+      beginCallClockAfterVideoReady,
       beginHelloPhase,
       clearStatusNotice,
       resetSpeechGate,
       scheduleAutoSpeechListening,
       schedulePostAudioListeningToIdle,
       setAudioPlayingState,
-      startWallClockTimer,
       syncConversationVideoByVolume,
     ]
   );
@@ -2343,6 +2693,8 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       greetingStartedRef.current = false;
       bridgeTriggeredRef.current = false;
       hasInteractiveTurnRef.current = false;
+      conversationNudgeCountRef.current = 0;
+      conversationNudgeIdxRef.current = 0;
       farewellTriggeredRef.current = false;
       farewellAudioFinishedRef.current = false;
       timerReachedZeroRef.current = false;
@@ -2360,9 +2712,12 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       setStatusNotice(null);
       setFarewellAudioEnded(false);
       setIsFarewellFrozen(false);
+      setPostFarewellListening(false);
       setShowSpeakCloserHint(false);
       setTimeLeft(plan.durationSeconds);
       setVideoState('hello');
+      callStartCommittedRef.current = false;
+      postFarewellListeningRef.current = false;
       return;
     }
 
@@ -2370,10 +2725,14 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     greetingStartedRef.current = false;
     bridgeTriggeredRef.current = false;
     hasInteractiveTurnRef.current = false;
+    conversationNudgeCountRef.current = 0;
+    conversationNudgeIdxRef.current = 0;
     farewellTriggeredRef.current = false;
     farewellAudioFinishedRef.current = false;
     timerReachedZeroRef.current = false;
     callEndedCalledRef.current = false;
+    callStartCommittedRef.current = false;
+    postFarewellListeningRef.current = false;
     timeLeftRef.current = plan.durationSeconds;
     callPhaseRef.current = 'waiting-greeting';
     setCallPhase('waiting-greeting');
@@ -2381,6 +2740,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     setStatusNotice(null);
     setFarewellAudioEnded(false);
     setIsFarewellFrozen(false);
+    setPostFarewellListening(false);
     setShowSpeakCloserHint(false);
     speechSixSecRetryCountRef.current = 0;
     setTimeLeft(plan.durationSeconds);
@@ -2404,12 +2764,12 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       }
     }
 
-    // Relógio wall-clock contínuo desde o momento em que a chamada é atendida
+    // Zero tela preta: o relógio wall-clock e o 'call-start' só começam quando o
+    // 1º clipe do Papai Noel tiver o 1º frame decodificado (readyState >= 3).
     pausedElapsedMsRef.current = 0;
     bgRetryCountRef.current = 0;
     setIsBgRetryingGreeting(false);
-    callStartMsRef.current = Date.now();
-    startWallClockTimer();
+    void beginCallClockAfterVideoReady();
 
     // Proteção após 4000ms se preparedMedia ainda estiver carregando:
     // tenta /audio/bank/ola_generico.mp3 E .wav; se ambos faltarem, exibe card de erro com "Tentar novamente"
@@ -2467,6 +2827,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       cleanupAllDevices();
     };
   }, [
+    beginCallClockAfterVideoReady,
     cleanupAllDevices,
     clearStatusNotice,
     isCallActive,
@@ -2632,10 +2993,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         return;
       }
 
-      if (countdownIntervalRef.current === null) {
-        callStartMsRef.current = Date.now() - pausedElapsedMsRef.current;
-        startWallClockTimer();
-      }
+      await beginCallClockAfterVideoReady();
 
       if (bgGreetingRetryTimeoutRef.current !== null) {
         window.clearTimeout(bgGreetingRetryTimeoutRef.current);
@@ -2651,6 +3009,17 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
       if (!mountedRef.current || farewellTriggeredRef.current || callEndedCalledRef.current) {
         return;
       }
+      // Sincronia: greeting inicia 0,4s após o clipe hello começar
+      const elapsedSinceHelloMs = Date.now() - helloStartedAtMsRef.current;
+      const greetingDelayMs = Math.max(0, GREETING_START_DELAY_MS - elapsedSinceHelloMs);
+      if (greetingDelayMs > 0) {
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, greetingDelayMs);
+        });
+      }
+      if (!mountedRef.current || farewellTriggeredRef.current || callEndedCalledRef.current) {
+        return;
+      }
 
       await playSantaAudio({
         audioBase64: greetingAudioBase64,
@@ -2660,6 +3029,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         disableBrowserFallback: true,
         queueIfPlaying: true,
         onStart: (meta) => {
+          pushSyncLog('audio-start', `greeting:${meta?.durationMs ?? 0}`);
           act1AudioStartedAtMsRef.current = Date.now();
           act1DurationMsRef.current = meta?.durationMs ?? 0;
           hasFirstAudioPlayedRef.current = true;
@@ -2673,6 +3043,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
         },
         onAudioVolume: syncConversationVideoByVolume,
         onEnd: () => {
+          pushSyncLog('audio-end', 'greeting');
           act1AudioEndedRef.current = true;
           act1AudioEndedAtMsRef.current = Date.now();
           setAudioPlayingState(false);
@@ -2702,6 +3073,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     })();
   }, [
     awaitHelloVideoPlay,
+    beginCallClockAfterVideoReady,
     beginHelloPhase,
     clearStatusNotice,
     config.childName,
@@ -2712,7 +3084,6 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
     scheduleAutoSpeechListening,
     schedulePostAudioListeningToIdle,
     setAudioPlayingState,
-    startWallClockTimer,
     syncConversationVideoByVolume,
   ]);
 
@@ -3182,6 +3553,9 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
 
   return (
     <div
+      data-testid="call-screen"
+      data-call-active={isCallActive ? 'true' : 'false'}
+      data-clip={effectiveVideoState}
       className={`fixed inset-0 h-[100dvh] z-20 flex items-center justify-center bg-[#0B0C10] ${
         isCallActive ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
       }`}
@@ -3214,7 +3588,11 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
           </div>
         )}
 
-        {/* TASK 2.5, 5.6 & T5: Dois elementos <video> com crossfade 700ms (troca) / 300ms (loop) + scale 1.03->1.0 */}
+        {/* TASK 2.5, 5.6 & T5: Dois elementos <video> com crossfade 400ms (troca) / 300ms (loop) + scale 1.03->1.0 */}
+        {/* Container de vídeo do Papai Noel: zoom/recorte (scale 1.11 + translate -2%) dentro de
+            overflow-hidden para tirar a marca d'água (KlingAI/Dreamina) do canto inferior
+            direito, mantendo o rosto centralizado. */}
+        <div className="absolute inset-0 overflow-hidden scale-[1.11] -translate-x-[2%] -translate-y-[2%]">
         <video
           ref={attachVideoARef}
           src={slotASrc}
@@ -3304,6 +3682,7 @@ export const VideoCallScreen: React.FC<VideoCallScreenProps> = ({
             activeBuffer === 'B' ? 'z-[12] opacity-100' : 'z-10 opacity-0'
           }`}
         />
+        </div>
 
         {/* Top Scrim + Timer ("Feliz Natal!" only on farewell audio onEnd) + Golden-Framed Child Front Camera PiP */}
         <div className="absolute inset-x-0 top-0 z-20 pt-safe px-4 pt-4 pb-12 bg-gradient-to-b from-black/75 via-black/30 to-transparent flex items-start justify-between gap-3 pointer-events-none">

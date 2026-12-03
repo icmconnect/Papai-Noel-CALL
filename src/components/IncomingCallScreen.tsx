@@ -123,6 +123,7 @@ export const IncomingCallScreen: React.FC<IncomingCallScreenProps> = ({
               />
               <button
                 type="button"
+                data-testid="accept-call"
                 onClick={onAccept}
                 aria-label="Atender ligação de vídeo"
                 className="relative z-10 w-[72px] h-[72px] rounded-full bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white flex items-center justify-center shadow-[0_10px_32px_rgba(16,185,129,0.5)] transition-transform cursor-pointer focus-visible:outline-2 focus-visible:outline-white"

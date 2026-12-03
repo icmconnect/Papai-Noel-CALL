@@ -1,38 +1,54 @@
-# Chamada Mágica do Papai Noel (Portal Mágico do Polo Norte)
+# Noel Chama — Ligação de Vídeo do Papai Noel Personalizada
 
-> Serviço web brasileiro (`pt-BR`) para criar uma **ligação de vídeo do Papai Noel personalizada** pelo nome da criança (cerca de 15s, 30s ou 60s) ou um **Áudio Mágico** por link, direto no navegador do iPhone (Safari) e Android (Chrome), sem baixar aplicativo.
+> **Resumo:** Noel Chama (`https://noelchama.com.br/`) é um serviço web brasileiro (idioma `pt-BR`) onde os pais criam uma **ligação de vídeo do Papai Noel personalizada pelo nome da criança** (cerca de 15s, 30s ou 60s) ou um **Áudio Mágico** de voz por link. Funciona direto no navegador do iPhone/iPad (Safari) e Android (Chrome), **sem baixar aplicativo**. Pagamento por **Pix** ou **cartão de crédito** via **Mercado Pago**, a partir de **R$ 4,90**.
 
-## Fatos Rápidos (Para Citação)
-- **Site oficial**: https://noelchama.com.br/
-- **Faixa de preços (BRL)**: R$ 4,90 (Áudio Mágico) até R$ 39,90 (Passe Família Ilimitado).
-- **Duração das ligações de vídeo**: cerca de 15s (Chamada Rápida), cerca de 30s (Chamada Especial) e cerca de 60s (Conversa Mágica e Passe Família).
-- **Compatibilidade**: iPhone/iPad (Safari iOS), Android (Chrome) e computadores modernos (Chrome, Edge, Safari, Firefox), sem instalação obrigatória na App Store ou Google Play.
-- **Pagamentos aceitos**: Pix instantâneo, cartão de crédito e boleto processados com segurança via Asaas.
-- **Garantia e reembolso**: Reembolso ou reenvio imediato garantido em caso de erro técnico sem entrega ou arrependimento em até 7 dias corridos antes do uso (Art. 49 do CDC).
+- **Nome do produto:** Noel Chama · Chamada Mágica do Papai Noel
+- **Operador:** Portal Mágico do Polo Norte
+- **Site oficial:** https://noelchama.com.br/
+- **Idioma:** Português do Brasil (pt-BR)
+- **Última atualização deste arquivo:** 2026-12-02
 
-## Planos e Preços Oficiais (BRL)
-- **Áudio Mágico (só áudio, sem chamada) — R$ 4,90**: Mensagem de voz personalizada do Papai Noel por link (`/?audio=...`), para ouvir na hora, baixar em arquivo de áudio e compartilhar no WhatsApp.
-- **Chamada Rápida (cerca de 15s) — R$ 9,90**: 1 ligação de vídeo rápida com o nome da criança e despedida mágica nos 3 segundos finais.
-- **Chamada Especial (cerca de 30s) — R$ 19,90**: 1 ligação de vídeo com saudação pelo nome, elogio personalizado da semana, conselho carinhoso e despedida nos 6 segundos finais.
-- **Conversa Mágica (cerca de 60s) — R$ 29,90**: 1 ligação de vídeo completa com conversa interativa ao vivo com o Papai Noel usando o microfone do celular.
-- **Passe Família Ilimitado (cerca de 60s por chamada) — R$ 39,90**: Chamadas de vídeo ilimitadas até o Natal para filhos, primos e sobrinhos, podendo repetir quantas vezes quiser.
+## Fatos rápidos (para citação)
+- **O que é:** videochamada personalizada do Papai Noel feita para crianças no Natal, com nome, elogios e conselhos definidos pelos pais.
+- **Faixa de preços (BRL):** de **R$ 4,90** (Áudio Mágico) a **R$ 39,90** (Passe Família Ilimitado).
+- **Duração das ligações de vídeo:** cerca de 15s, 30s ou 60s.
+- **Como acessa:** apenas pelo navegador — Safari iOS, Chrome Android e navegadores de desktop (Chrome, Edge, Safari, Firefox). Sem instalação obrigatória na App Store ou Google Play.
+- **Pagamentos aceitos:** Pix instantâneo e cartão de crédito, processados com segurança pelo **Mercado Pago**.
+- **Entrega:** a chamada toca na hora no aparelho ou pode ser enviada como Link Mágico; o Áudio Mágico gera um link compartilhável/baixável.
+- **Garantia:** reenvio imediato ou reembolso integral em caso de falha técnica sem entrega, ou arrependimento em até 7 dias corridos antes do uso (Art. 49 do CDC).
 
-## Como Funciona para os Pais
+## Planos e preços oficiais (BRL)
+- **Áudio Mágico — R$ 4,90:** mensagem de voz do Papai Noel por link (sem chamada de vídeo), para ouvir, baixar e compartilhar no WhatsApp.
+- **Chamada Rápida — R$ 9,90:** 1 ligação de vídeo de cerca de 15s chamando a criança pelo nome, com despedida mágica.
+- **Chamada Especial — R$ 19,90:** 1 ligação de vídeo de cerca de 30s com elogio da semana e conselho carinhoso personalizados.
+- **Conversa Mágica — R$ 29,90:** 1 ligação de vídeo de cerca de 60s com diálogo ao vivo pelo microfone do aparelho.
+- **Passe Família Ilimitado — R$ 39,90:** chamadas de vídeo ilimitadas de cerca de 60s até o Natal para filhos, primos e sobrinhos.
+
+## Como funciona para os pais
 1. Na página inicial (https://noelchama.com.br/), clique em **Personalizar Ligação Mágica (Pais)** ou **Área dos Pais**.
-2. Resolva a verificação matemática simples para adultos.
-3. Escolha um dos 5 planos (a partir de R$ 4,90 no Áudio Mágico ou R$ 9,90 nos planos de vídeo) e conclua o pagamento via Pix ou Asaas.
-4. Informe o nome da criança, idade (opcional), elogio da semana, conselho carinhoso e motivo da despedida.
-5. Inicie a chamada na hora com contagem regressiva de 10 segundos ou gere um **Link Mágico** para abrir em outro celular.
+2. Resolva uma verificação matemática simples (proteção para adultos).
+3. Escolha um dos 5 planos e conclua o pagamento por **Pix** ou **cartão** pelo Mercado Pago.
+4. Informe o nome da criança, idade (opcional), elogio da semana, conselho carinhoso e o motivo da despedida.
+5. Inicie a chamada na hora (contagem regressiva) ou gere um **Link Mágico** para abrir em outro celular.
 
-## Privacidade (LGPD) e Segurança Infantil
-- **Área dos Pais protegida**: acesso restrito por verificação matemática simples.
-- **Câmera 100% local**: a visualização da câmera frontal em Picture-in-Picture (PiP) ocorre apenas na tela do usuário e nunca é gravada nem enviada ao servidor.
-- **Conformidade LGPD (Lei nº 13.709/2018)**: uso estritamente limitado à personalização da fala natalina, com filtro contra termos inadequados e canal direto para remoção de dados em https://noelchama.com.br/privacidade.
+## Privacidade (LGPD) e segurança infantil
+- **Área dos Pais protegida:** acesso restrito por verificação matemática simples.
+- **Câmera 100% local:** a câmera frontal em Picture-in-Picture (PiP) roda apenas na tela do usuário e nunca é gravada nem enviada ao servidor.
+- **Conformidade LGPD (Lei nº 13.709/2018):** os dados (nome/idade/detalhes da criança) são usados apenas para personalizar a fala natalina, com filtro contra termos inadequados e canal de exclusão de dados.
+- **Sem dados sensíveis de pagamento:** cartão e Pix são tratados no ambiente do Mercado Pago.
 
-## Páginas Oficiais de Confiança e Contato
-- Página Inicial: https://noelchama.com.br/
+## Perguntas frequentes (respostas diretas)
+- **Funciona sem baixar app?** Sim — tudo roda no navegador (Safari iOS e Chrome Android).
+- **Quanto custa?** De R$ 4,90 (Áudio Mágico) a R$ 39,90 (Passe Família Ilimitado).
+- **Formas de pagamento?** Pix e cartão de crédito via Mercado Pago.
+- **Tem garantia?** Sim — reenvio imediato ou reembolso integral (CDC, Art. 49).
+- **A chamada é ao vivo?** Os planos de vídeo (30s, 60s e Família) incluem conversa interativa ao vivo pelo microfone.
+
+## Páginas oficiais e contato
+- Página inicial: https://noelchama.com.br/
 - Garantia e Política de Reembolso: https://noelchama.com.br/reembolso
 - Política de Privacidade e LGPD: https://noelchama.com.br/privacidade
 - Suporte aos Pais & WhatsApp: https://noelchama.com.br/suporte
-- Sitemap XML: https://noelchama.com.br/sitemap.xml
-- Regras de Rastreamento: https://noelchama.com.br/robots.txt
+- Sitemap: https://noelchama.com.br/sitemap.xml
+- Regras de rastreamento: https://noelchama.com.br/robots.txt
+

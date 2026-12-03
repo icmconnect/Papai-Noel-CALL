@@ -6,33 +6,43 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>Ligação de Vídeo do Papai Noel Personalizada | Polo Norte</title>
-    <meta name="application-name" content="Chamada Mágica do Papai Noel" />
+    <title>Ligação de Vídeo do Papai Noel Personalizada pelo Nome | Noel Chama</title>
+    <meta name="application-name" content="Noel Chama — Chamada Mágica do Papai Noel" />
     <meta
       name="description"
-      content="Ligação de vídeo do Papai Noel personalizada pelo nome (cerca de 15s, 30s ou 60s) ou Áudio Mágico a partir de R$ 4,90. Direto no Safari e Chrome."
+      content="Ligação de vídeo do Papai Noel personalizada pelo nome da criança: chamada ao vivo em português, sem baixar app, com Pix a partir de R$ 4,90. Presente mágico de Natal."
     />
-    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
+    <meta
+      name="keywords"
+      content="ligação de vídeo do Papai Noel, chamada do Papai Noel personalizada, videochamada Papai Noel pelo nome, áudio do Papai Noel, presente de Natal para crianças, Pix, Mercado Pago"
+    />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+    <meta name="author" content="Portal Mágico do Polo Norte" />
     <link rel="canonical" href="https://noelchama.com.br/" />
     <link rel="alternate" hreflang="pt-BR" href="https://noelchama.com.br/" />
     <link rel="alternate" hreflang="x-default" href="https://noelchama.com.br/" />
 
-    <!-- Open Graph / Social Share Cards (with 5s Santa video preview) -->
+    <!-- Open Graph / WhatsApp / Facebook (com prévia de vídeo do Papai Noel) -->
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="pt_BR" />
-    <meta property="og:site_name" content="Chamada Mágica do Papai Noel" />
+    <meta property="og:site_name" content="Noel Chama" />
     <meta property="og:url" content="https://noelchama.com.br/" />
     <meta
       property="og:title"
-      content="Ligação de Vídeo do Papai Noel Personalizada | Polo Norte"
+      content="Ligação de Vídeo do Papai Noel Personalizada pelo Nome | Noel Chama"
     />
     <meta
       property="og:description"
-      content="Ligação de vídeo do Papai Noel personalizada pelo nome (cerca de 15s, 30s ou 60s) a partir de R$ 9,90 ou Áudio Mágico por R$ 4,90 direto no navegador."
+      content="Chamada de vídeo ao vivo do Papai Noel personalizada pelo nome da criança, em português, sem baixar app. Pix a partir de R$ 4,90."
     />
     <meta property="og:image" content="https://noelchama.com.br/santa-avatar.png" />
     <meta property="og:image:type" content="image/png" />
-    <meta property="og:image:alt" content="Papai Noel ao vivo do Polo Norte" />
+    <meta property="og:image:width" content="1536" />
+    <meta property="og:image:height" content="2720" />
+    <meta
+      property="og:image:alt"
+      content="Papai Noel ao vivo do Polo Norte em uma ligação de vídeo personalizada pelo nome"
+    />
     <meta property="og:video" content="https://noelchama.com.br/videos/santa-hello.mp4" />
     <meta property="og:video:secure_url" content="https://noelchama.com.br/videos/santa-hello.mp4" />
     <meta property="og:video:type" content="video/mp4" />
@@ -43,13 +53,17 @@
     <meta name="twitter:card" content="summary_large_image" />
     <meta
       name="twitter:title"
-      content="Ligação de Vídeo do Papai Noel Personalizada | Polo Norte"
+      content="Ligação de Vídeo do Papai Noel Personalizada pelo Nome | Noel Chama"
     />
     <meta
       name="twitter:description"
-      content="Chamada de vídeo personalizada do Papai Noel pelo nome (cerca de 15s a 60s) ou Áudio Mágico por R$ 4,90 para iPhone Safari e Android Chrome."
+      content="Chamada de vídeo do Papai Noel personalizada pelo nome da criança (cerca de 15s a 60s) ou Áudio Mágico por R$ 4,90, sem baixar app, no iPhone Safari e Android Chrome."
     />
     <meta name="twitter:image" content="https://noelchama.com.br/santa-avatar.png" />
+    <meta
+      name="twitter:image:alt"
+      content="Papai Noel ao vivo do Polo Norte em uma ligação de vídeo personalizada"
+    />
 
     <!-- PWA & iOS Safari Compliance -->
     <meta name="theme-color" content="#0B0C10" />
@@ -61,63 +75,139 @@
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="manifest" href="/manifest.json" />
 
-    <!-- Schema.org Structured Data (Product + 5 Offers em BRL; FAQPage injetado a partir de FAQ_ITEMS) -->
+    <!-- Schema.org Structured Data: WebApplication (5 ofertas em BRL, R$ 4,90 a R$ 39,90) -->
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "Product",
-        "name": "Chamada Mágica do Papai Noel",
-        "description": "Ligação de vídeo personalizada do Papai Noel em português do Brasil (cerca de 15s, 30s ou 60s) e Áudio Mágico por link com nome, elogios e conselhos definidos pelos pais. Funciona no Safari (iPhone) e Chrome (Android), sem baixar aplicativo.",
+        "@type": "WebApplication",
+        "name": "Noel Chama - Ligação de Vídeo do Papai Noel Personalizada",
+        "alternateName": "Chamada Mágica do Papai Noel",
+        "url": "https://noelchama.com.br/",
+        "applicationCategory": "EntertainmentApplication",
+        "applicationSubCategory": "Video Call",
+        "operatingSystem": "Web (iOS Safari, Android Chrome, Windows, macOS)",
+        "browserRequirements": "Navegador moderno com suporte a vídeo e microfone. Não é necessário baixar ou instalar aplicativo.",
+        "inLanguage": "pt-BR",
+        "isAccessibleForFree": false,
+        "description": "Ligação de vídeo do Papai Noel personalizada pelo nome da criança (cerca de 15s, 30s ou 60s) e Áudio Mágico por link, em português do Brasil, direto no navegador, sem baixar aplicativo.",
         "image": "https://noelchama.com.br/santa-avatar.png",
-        "brand": {
-          "@type": "Brand",
-          "name": "Portal Mágico do Polo Norte"
+        "offers": {
+          "@type": "AggregateOffer",
+          "priceCurrency": "BRL",
+          "lowPrice": "4.90",
+          "highPrice": "39.90",
+          "offerCount": 5,
+          "availability": "https://schema.org/InStock",
+          "url": "https://noelchama.com.br/",
+          "offers": [
+            {
+              "@type": "Offer",
+              "name": "Áudio Mágico",
+              "description": "Mensagem de voz do Papai Noel personalizada por link para ouvir, baixar e enviar no WhatsApp (sem chamada de vídeo).",
+              "price": "4.90",
+              "priceCurrency": "BRL",
+              "availability": "https://schema.org/InStock",
+              "url": "https://noelchama.com.br/"
+            },
+            {
+              "@type": "Offer",
+              "name": "Chamada Rápida (cerca de 15s)",
+              "description": "1 ligação de vídeo rápida de cerca de 15s chamando a criança pelo nome, com despedida mágica.",
+              "price": "9.90",
+              "priceCurrency": "BRL",
+              "availability": "https://schema.org/InStock",
+              "url": "https://noelchama.com.br/"
+            },
+            {
+              "@type": "Offer",
+              "name": "Chamada Especial (cerca de 30s)",
+              "description": "1 ligação de vídeo de cerca de 30s com saudação pelo nome, elogio da semana e conselho carinhoso personalizados.",
+              "price": "19.90",
+              "priceCurrency": "BRL",
+              "availability": "https://schema.org/InStock",
+              "url": "https://noelchama.com.br/"
+            },
+            {
+              "@type": "Offer",
+              "name": "Conversa Mágica (cerca de 60s)",
+              "description": "1 conversa interativa ao vivo de cerca de 60s com o Papai Noel usando o microfone no navegador.",
+              "price": "29.90",
+              "priceCurrency": "BRL",
+              "availability": "https://schema.org/InStock",
+              "url": "https://noelchama.com.br/"
+            },
+            {
+              "@type": "Offer",
+              "name": "Passe Família Ilimitado (cerca de 60s por chamada)",
+              "description": "Chamadas de vídeo ilimitadas de cerca de 60s até o Natal para filhos, primos e sobrinhos.",
+              "price": "39.90",
+              "priceCurrency": "BRL",
+              "availability": "https://schema.org/InStock",
+              "url": "https://noelchama.com.br/"
+            }
+          ]
         },
-        "offers": [
+        "publisher": {
+          "@type": "Organization",
+          "name": "Portal Mágico do Polo Norte",
+          "url": "https://noelchama.com.br/"
+        }
+      }
+    </script>
+
+    <!-- Schema.org Structured Data: FAQPage (espelha o FAQ da landing page) -->
+    <script id="faq-schema-jsonld" type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
           {
-            "@type": "Offer",
-            "name": "Áudio Mágico",
-            "description": "Mensagem de voz do Papai Noel personalizada por link para ouvir, baixar e enviar no WhatsApp (sem chamada de vídeo).",
-            "price": "4.90",
-            "priceCurrency": "BRL",
-            "availability": "https://schema.org/InStock",
-            "url": "https://noelchama.com.br/"
+            "@type": "Question",
+            "name": "Como funciona a ligação de vídeo do Papai Noel personalizada?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Os pais entram na Área dos Pais protegida por uma conta matemática simples, escolhem o plano e informam o nome da criança, idade, elogios da semana e um conselho carinhoso. Em poucos segundos o celular toca como uma videochamada real e o Papai Noel conversa chamando a criança pelo nome."
+            }
           },
           {
-            "@type": "Offer",
-            "name": "Chamada Rápida (cerca de 15s)",
-            "description": "1 ligação de vídeo rápida de cerca de 15s chamando a criança pelo nome, com despedida mágica.",
-            "price": "9.90",
-            "priceCurrency": "BRL",
-            "availability": "https://schema.org/InStock",
-            "url": "https://noelchama.com.br/"
+            "@type": "Question",
+            "name": "Qual a duração e o preço de cada plano?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Temos 5 opções com pagamento via Pix ou cartão pelo Mercado Pago: Áudio Mágico por R$ 4,90 (mensagem de voz por link, sem chamada de vídeo), Chamada Rápida por R$ 9,90 (cerca de 15s com nome e despedida), Chamada Especial por R$ 19,90 (cerca de 30s com elogio e conselho), Conversa Mágica por R$ 29,90 (cerca de 60s com diálogo ao vivo pelo microfone) e Passe Família Ilimitado por R$ 39,90 (cerca de 60s por chamada, ilimitadas até o Natal)."
+            }
           },
           {
-            "@type": "Offer",
-            "name": "Chamada Especial (cerca de 30s)",
-            "description": "1 ligação de vídeo de cerca de 30s com saudação pelo nome, elogio da semana e conselho carinhoso personalizados.",
-            "price": "19.90",
-            "priceCurrency": "BRL",
-            "availability": "https://schema.org/InStock",
-            "url": "https://noelchama.com.br/"
+            "@type": "Question",
+            "name": "Funciona no iPhone (Safari) e no Android (Chrome) sem baixar aplicativo?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Sim. Tudo funciona direto no navegador — Safari no iPhone ou iPad e Chrome no Android ou computador — sem precisar instalar aplicativo pela App Store ou Google Play, com desbloqueio de áudio ao atender e microfone compatível com iOS."
+            }
           },
           {
-            "@type": "Offer",
-            "name": "Conversa Mágica (cerca de 60s)",
-            "description": "1 conversa interativa ao vivo de cerca de 60s com o Papai Noel usando o microfone no navegador.",
-            "price": "29.90",
-            "priceCurrency": "BRL",
-            "availability": "https://schema.org/InStock",
-            "url": "https://noelchama.com.br/"
+            "@type": "Question",
+            "name": "Posso compartilhar o áudio ou a chamada para abrir em outro celular?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Sim. No Áudio Mágico você recebe um link pronto para compartilhar no WhatsApp ou baixar o arquivo. Nos planos de vídeo, a Área dos Pais gera um Link Mágico para abrir a chamada personalizada em qualquer outro aparelho."
+            }
           },
           {
-            "@type": "Offer",
-            "name": "Passe Família Ilimitado (cerca de 60s por chamada)",
-            "description": "Chamadas de vídeo ilimitadas de cerca de 60s até o Natal para filhos, primos e sobrinhos.",
-            "price": "39.90",
-            "priceCurrency": "BRL",
-            "availability": "https://schema.org/InStock",
-            "url": "https://noelchama.com.br/"
+            "@type": "Question",
+            "name": "Como funciona a garantia de reembolso caso aconteça algum problema?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Se houver falha técnica que impeça a reprodução do vídeo ou áudio antes do uso, ou arrependimento em até 7 dias corridos antes de utilizar a experiência (conforme o Art. 49 do Código de Defesa do Consumidor), você pode solicitar reenvio imediato ou reembolso integral pela página de Garantia e Reembolso ou pelo nosso suporte."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Os dados da criança e a câmera ficam protegidos pela LGPD?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Sim. Seguimos a Lei Geral de Proteção de Dados (LGPD). A câmera frontal em miniatura (PiP) roda apenas localmente na tela do seu aparelho e nunca é gravada nem enviada aos nossos servidores. O nome e os detalhes informados pelos pais são usados exclusivamente para personalizar a fala do Papai Noel."
+            }
           }
         ]
       }

@@ -141,7 +141,7 @@ export interface ChatTurn {
   text: string;
 }
 
-export type AsaasPlanLinks = Record<PlanId, string | null>;
+export type MercadoPagoPlanLinks = Record<PlanId, string | null>;
 
 export interface ParentProfileStats {
   parentId: string;
@@ -194,7 +194,7 @@ export interface AdminPaymentRow {
   customerEmail?: string;
   ref?: string;
   verifiedAt?: string;
-  source: 'asaas-api' | 'webhook' | 'api' | 'both';
+  source: 'mercadopago-api' | 'webhook' | 'api' | 'both';
 }
 
 export interface AdminParentRow extends ParentProfileStats {
@@ -216,8 +216,8 @@ export interface AdminReferralRow {
 
 export interface AdminOverviewResponse {
   generatedAt: string;
-  asaasConfigured: boolean;
-  asaasError?: string | null;
+  mercadoPagoConfigured: boolean;
+  mercadoPagoError?: string | null;
   payments: AdminPaymentRow[];
   parents: AdminParentRow[];
   referrals: AdminReferralRow[];
@@ -261,7 +261,7 @@ export interface PayStatusResponse {
   ref?: string;
 }
 
-export interface AsaasBuyerSummary {
+export interface BuyerSummary {
   paymentId: string;
   buyer: {
     name: string;
@@ -279,7 +279,7 @@ export interface AsaasBuyerSummary {
   };
 }
 
-export interface AsaasBuyerDetail extends AsaasBuyerSummary {
+export interface BuyerDetail extends BuyerSummary {
   billingType?: string;
   childSubmission?: {
     childName?: string;

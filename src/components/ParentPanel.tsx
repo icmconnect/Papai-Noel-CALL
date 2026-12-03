@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  AsaasPlanLinks,
+  MercadoPagoPlanLinks,
   CallConfig,
   FAREWELL_OPTIONS,
   PLANS,
@@ -36,7 +36,7 @@ interface ParentPanelProps {
   onGenerateAudioMagic?: () => void;
   isGeneratingAudio?: boolean;
   error: string | null;
-  asaasLinks: AsaasPlanLinks;
+  mercadoPagoLinks: MercadoPagoPlanLinks;
   entitlementToken: string | null;
   paidPlanId: PlanId | null;
   parentId?: string | null;
@@ -153,7 +153,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
   onGenerateAudioMagic,
   isGeneratingAudio = false,
   error,
-  asaasLinks,
+  mercadoPagoLinks,
   entitlementToken,
   paidPlanId,
   parentId,
@@ -190,6 +190,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
   const [isRedirectingCard, setIsRedirectingCard] = useState<boolean>(false);
   const [isPreviewingVoice, setIsPreviewingVoice] = useState<boolean>(false);
   const voicePreviewCapTimerRef = React.useRef<number | null>(null);
+  const autoDebugAttemptedRef = React.useRef(false);
 
   useEffect(() => {
     return () => {
@@ -198,6 +199,20 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
       }
     };
   }, []);
+
+  // Modo Teste automático em localhost: libera todos os planos sem pedir ADMIN_TOKEN.
+  useEffect(() => {
+    if (!onToggleDebugMode) return;
+    if (debugModeActive || isTogglingDebug) return;
+    if (requiresAdminToken) return;
+    if (autoDebugAttemptedRef.current) return;
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    const isLocalhost =
+      !host || host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0';
+    if (!isLocalhost) return;
+    autoDebugAttemptedRef.current = true;
+    void onToggleDebugMode(true);
+  }, [onToggleDebugMode, debugModeActive, isTogglingDebug, requiresAdminToken]);
 
   const handlePreviewSantaVoice = async () => {
     if (isPreviewingVoice) {
@@ -466,7 +481,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
     setIsRedirectingCard(true);
     persistPendingCheckout(checkoutModalPlanId, undefined, pixParentEmail);
 
-    const staticUrl = asaasLinks[checkoutModalPlanId];
+    const staticUrl = mercadoPagoLinks[checkoutModalPlanId];
     if (isSafeHttpUrl(staticUrl)) {
       window.location.href = staticUrl;
       return;
@@ -478,6 +493,8 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           planId: checkoutModalPlanId,
+          ...(pixParentName.trim() ? {parentName: pixParentName.trim()} : {}),
+          ...(pixParentEmail.trim() ? {parentEmail: pixParentEmail.trim().toLowerCase()} : {}),
           ...(referrerId ? {ref: referrerId} : {}),
         }),
       });
@@ -488,12 +505,12 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
       }
       setPixError(
         data.error ||
-          `Link de checkout Asaas não configurado no servidor para este plano (ASAAS_API_KEY ou ASAAS_LINK_${checkoutModalPlanId.toUpperCase()}).`
+          `Link de checkout Mercado Pago não configurado no servidor para o plano ${checkoutModalPlanId.toUpperCase()}. Verifique MERCADOPAGO_ACCESS_TOKEN no servidor.`
       );
       setIsRedirectingCard(false);
     } catch {
       setPixError(
-        `Link de checkout Asaas não configurado no servidor para este plano (ASAAS_API_KEY ou ASAAS_LINK_${checkoutModalPlanId.toUpperCase()}).`
+        `Link de checkout Mercado Pago não configurado no servidor para o plano ${checkoutModalPlanId.toUpperCase()}. Verifique MERCADOPAGO_ACCESS_TOKEN no servidor.`
       );
       setIsRedirectingCard(false);
     }
@@ -562,6 +579,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
 
   const selectedPlan = PLANS.find((p) => p.id === config.planId) || PLANS[3];
   const isAudioPlan = selectedPlan.id === 'audio';
+  const isQuick15sPlan = selectedPlan.id === '15s';
   const isSelectedPlanPaid = isPlanAuthorized(
     paidPlanId,
     entitlementToken,
@@ -601,6 +619,17 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
     if (!onToggleDebugMode) return;
     if (debugModeActive) {
       await onToggleDebugMode(false);
+      return;
+    }
+
+    // Em localhost (requiresAdminToken === false) o servidor libera o Modo Teste
+    // automaticamente, sem Token Admin. Não abrir o modal de senha nesse caso.
+    if (!requiresAdminToken) {
+      const bypassResult = await onToggleDebugMode(true, '');
+      if (bypassResult && !bypassResult.ok) {
+        setModalTokenError('ADMIN_TOKEN exigido pelo servidor neste ambiente.');
+        setShowAdminTokenModal(true);
+      }
       return;
     }
 
@@ -668,10 +697,11 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
             <span>Voltar</span>
           </button>
           <h1
-            className="text-base sm:text-lg font-semibold text-[#F5D97E] truncate"
+            className="text-sm sm:text-lg font-semibold text-[#F5D97E] truncate"
             style={{fontFamily: 'var(--font-display)'}}
           >
-            Área dos Pais · Personalizar Chamada
+            <span className="sm:hidden">Personalizar Chamada</span>
+            <span className="hidden sm:inline">Área dos Pais · Personalizar Chamada</span>
           </h1>
           {onOpenMyMagics ? (
             <button
@@ -699,7 +729,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                 MODO DEBUG ATIVO
               </span>
               <span className="text-xs sm:text-sm font-medium text-red-100">
-                Checkout Asaas ignorado para testes. Desative antes do deploy em produção.
+                Checkout Mercado Pago ignorado para testes. Desative antes do deploy em produção.
               </span>
             </div>
           </div>
@@ -730,16 +760,18 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
           </div>
         )}
 
-        {/* Section 1: 5 Planos com Checkout Asaas */}
+        {/* Section 1: 5 Planos com Checkout Mercado Pago */}
         <section aria-labelledby="planos-heading" className="space-y-4">
-          {onToggleDebugMode && (
+          {onToggleDebugMode && (!requiresAdminToken || debugModeActive) && (
             <div className="rounded-2xl border border-white/15 bg-[#13151C] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-0.5">
                 <span className="text-sm font-semibold text-[#F7F4EC] flex items-center gap-2">
                   <span>🔓 Modo Teste (Sem Pagamento)</span>
                 </span>
                 <p className="text-xs text-[#A8A396]">
-                  Ative usando o Token Admin para liberar todos os planos sem passar pelo Asaas.
+                  {requiresAdminToken
+                    ? 'Ative usando o Token Admin para liberar todos os planos sem passar pelo Mercado Pago.'
+                    : 'Localhost detectado: liberado automaticamente, sem Token Admin.'}
                 </p>
               </div>
               <button
@@ -778,7 +810,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
               <p className="text-sm text-[#A8A396] mt-1">
                 {debugModeActive
                   ? 'Modo Debug ativo: clique em "Selecionar plano" em qualquer card para abrir a chamada diretamente sem checkout.'
-                  : 'Selecione a experiência ideal para sua família. Clique em "Selecionar plano" para abrir o pagamento seguro via Asaas.'}
+                  : 'Selecione a experiência ideal para sua família. Clique em "Selecionar plano" para abrir o pagamento seguro via Mercado Pago.'}
               </p>
             </div>
             <button
@@ -942,7 +974,8 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
               2. Detalhes para o Papai Noel
             </h2>
             <p className="text-sm text-[#A8A396] mt-1">
-              O Gemini cria as falas personalizadas em português e a voz do Papai Noel na hora.
+              O Papai Noel chama a criança pelo nome com a voz oficial gravada do Papai Noel,
+              gerada na hora em português.
             </p>
           </div>
 
@@ -980,6 +1013,26 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
             </div>
           </div>
 
+          {isQuick15sPlan && (
+            <div className="rounded-2xl border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <Sparkles className="w-4 h-4 text-[#F5D97E] mt-0.5 shrink-0" aria-hidden="true" />
+                <p className="text-xs sm:text-sm text-[#F5D97E] leading-relaxed">
+                  O plano <strong>Chamada Rápida (15s)</strong> fala só o nome e a despedida. Para o
+                  Papai Noel dar o <strong>elogio</strong> e o <strong>conselho carinhoso</strong>,
+                  faça upgrade para o plano de 30s.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => updateField('planId', '30s')}
+                className="min-h-[42px] px-4 rounded-xl bg-[#D4AF37] text-[#0B0C10] text-xs font-bold hover:bg-[#E5C454] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                Fazer upgrade · 30s R$ 19,90
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-2">
               <label htmlFor="praise" className="block text-sm font-medium text-[#E5E0D4]">
@@ -988,10 +1041,19 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
               <textarea
                 id="praise"
                 rows={3}
+                disabled={isQuick15sPlan}
                 value={config.praise}
                 onChange={(e) => updateField('praise', e.target.value)}
-                placeholder="Ex: Guardou todos os brinquedos, ajudou o irmãozinho e comeu os legumes."
-                className="w-full p-4 rounded-xl bg-[#13151C] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37] resize-none"
+                placeholder={
+                  isQuick15sPlan
+                    ? 'Disponível nos planos de 30s ou mais.'
+                    : 'Ex: Guardou todos os brinquedos, ajudou o irmãozinho e comeu os legumes.'
+                }
+                className={`w-full p-4 rounded-xl bg-[#13151C] border text-sm text-white placeholder:text-[#6B7280] focus:outline-none resize-none ${
+                  isQuick15sPlan
+                    ? 'border-white/10 opacity-50 cursor-not-allowed'
+                    : 'border-white/15 focus:border-[#D4AF37]'
+                }`}
               />
             </div>
 
@@ -1002,10 +1064,19 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
               <textarea
                 id="advice"
                 rows={3}
+                disabled={isQuick15sPlan}
                 value={config.advice}
                 onChange={(e) => updateField('advice', e.target.value)}
-                placeholder="Ex: Escovar bem os dentes antes de dormir e obedecer na hora do banho."
-                className="w-full p-4 rounded-xl bg-[#13151C] border border-white/15 text-sm text-white placeholder:text-[#6B7280] focus:outline-none focus:border-[#D4AF37] resize-none"
+                placeholder={
+                  isQuick15sPlan
+                    ? 'Disponível nos planos de 30s ou mais.'
+                    : 'Ex: Escovar bem os dentes antes de dormir e obedecer na hora do banho.'
+                }
+                className={`w-full p-4 rounded-xl bg-[#13151C] border text-sm text-white placeholder:text-[#6B7280] focus:outline-none resize-none ${
+                  isQuick15sPlan
+                    ? 'border-white/10 opacity-50 cursor-not-allowed'
+                    : 'border-white/15 focus:border-[#D4AF37]'
+                }`}
               />
             </div>
           </div>
@@ -1434,7 +1505,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                   ) : (
                     <>
                       <CreditCard className="w-4 h-4" aria-hidden="true" />
-                      <span>Pagar com Cartão ou Boleto (Asaas)</span>
+                      <span>Pagar com Cartão (Mercado Pago)</span>
                     </>
                   )}
                 </button>
@@ -1485,7 +1556,7 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                   onClick={() => void handleSameTabCardOrBoletoCheckout()}
                   className="w-full min-h-[40px] px-4 rounded-xl border border-white/15 text-xs font-medium text-[#D1D5DB] hover:bg-white/5 cursor-pointer"
                 >
-                  Prefere Cartão ou Boleto? Pagar no Asaas
+                  Prefere Cartão? Pagar no Mercado Pago
                 </button>
               </div>
             )}

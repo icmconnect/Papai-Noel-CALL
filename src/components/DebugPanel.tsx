@@ -651,7 +651,9 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <span
                   className={`px-3 py-1 rounded-full text-xs font-bold border ${
-                    resolvedVoiceSource === 'gemini-tts' || resolvedVoiceSource === 'audio-bank'
+                    resolvedVoiceSource === 'elevenlabs' ||
+                    resolvedVoiceSource === 'gemini-tts' ||
+                    resolvedVoiceSource === 'audio-bank'
                       ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
                       : 'bg-red-500/15 border-red-400/40 text-red-300'
                   }`}
