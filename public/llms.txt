@@ -44,6 +44,10 @@
 - **Tem garantia?** Sim — reenvio imediato ou reembolso integral (CDC, Art. 49).
 - **A chamada é ao vivo?** Os planos de vídeo (30s, 60s e Família) incluem conversa interativa ao vivo pelo microfone.
 
+## Ferramentas gratuitas (sem cadastro, 100% no navegador)
+- **Cartões de Natal Grátis** (https://noelchama.com.br/cartoes): 6 artes natalinas desenhadas em canvas HTML5, com frase e assinatura personalizáveis. Gera imagem PNG para baixar ou enviar no WhatsApp. Gratuito, sem conta e sem upload de imagens para servidor.
+- **Sorteio de Amigo Secreto pelo WhatsApp** (https://noelchama.com.br/amigo-secreto): cadastro dos participantes no navegador, sorteio aleatório sem repetição (ninguém tira a si mesmo) e um botão de WhatsApp por participante com link para ver quem tirou. Gratuito; os nomes ficam apenas no navegador do usuário.
+
 ## Páginas oficiais e contato
 - Página inicial: https://noelchama.com.br/
 - Garantia e Política de Reembolso: https://noelchama.com.br/reembolso

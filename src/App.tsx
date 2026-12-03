@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import {AdminScreen} from './components/AdminScreen';
 import {AudioMagicScreen} from './components/AudioMagicScreen';
+import {ChristmasCardsScreen} from './components/ChristmasCardsScreen';
+import {SecretSantaScreen} from './components/SecretSantaScreen';
 import {CustomAudioCreatorScreen} from './components/CustomAudioCreatorScreen';
 import {CustomAudioGiftScreen} from './components/CustomAudioGiftScreen';
 import {DebugPanel} from './components/DebugPanel';
@@ -403,6 +405,19 @@ export default function App() {
             window.location.assign('/');
           }}
         />
+      </div>
+    );
+  }
+
+  // Ferramentas 100% client-side (sem servidor/banco). Rotas resolvidas por pathname, como /admin.
+  const normalizedPathname =
+    typeof window !== 'undefined' ? window.location.pathname.replace(/\/+$/, '') || '/' : '/';
+  if (normalizedPathname === '/cartoes' || normalizedPathname === '/amigo-secreto') {
+    return (
+      <div className="min-h-[100dvh] bg-[#0B0C10] text-[#F7F4EC] relative overflow-x-hidden">
+        <SnowfallBackground />
+        <OfflineIndicator />
+        {normalizedPathname === '/cartoes' ? <ChristmasCardsScreen /> : <SecretSantaScreen />}
       </div>
     );
   }
@@ -2382,6 +2397,50 @@ export default function App() {
             onOpenRecadoCreator={() => handleOpenCustomAudioCreator('recado')}
             onOpenZueiraCreator={() => handleOpenCustomAudioCreator('zueira')}
           />
+
+          {/* Ferramentas gratuitas (client-side) em destaque na Home */}
+          <section
+            aria-labelledby="free-tools-heading"
+            className="relative z-10 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-2 pb-4"
+          >
+            <h2 id="free-tools-heading" className="sr-only">
+              Ferramentas grátis de Natal
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
+              <a
+                href="/cartoes"
+                className="group rounded-2xl border border-[#D4AF37]/40 bg-[#13151C]/90 backdrop-blur-md p-4 flex items-start gap-3 hover:border-[#D4AF37] hover:brightness-110 transition-all"
+              >
+                <span className="w-10 h-10 rounded-xl bg-[#D4AF37]/15 border border-[#D4AF37]/50 text-[#F5D97E] flex items-center justify-center shrink-0">
+                  <Sparkles className="w-5 h-5" aria-hidden="true" />
+                </span>
+                <span className="min-w-0">
+                  <strong className="block text-sm font-bold text-[#F7F4EC]">
+                    Cartões de Natal Grátis
+                  </strong>
+                  <span className="mt-1 block text-xs text-[#C7C2B6] leading-relaxed">
+                    Escolha uma das 6 artes, escreva sua frase e envie no WhatsApp. Sem cadastro.
+                  </span>
+                </span>
+              </a>
+              <a
+                href="/amigo-secreto"
+                className="group rounded-2xl border border-[#D4AF37]/40 bg-[#13151C]/90 backdrop-blur-md p-4 flex items-start gap-3 hover:border-[#D4AF37] hover:brightness-110 transition-all"
+              >
+                <span className="w-10 h-10 rounded-xl bg-[#D4AF37]/15 border border-[#D4AF37]/50 text-[#F5D97E] flex items-center justify-center shrink-0">
+                  <Gift className="w-5 h-5" aria-hidden="true" />
+                </span>
+                <span className="min-w-0">
+                  <strong className="block text-sm font-bold text-[#F7F4EC]">
+                    Sorteio de Amigo Secreto
+                  </strong>
+                  <span className="mt-1 block text-xs text-[#C7C2B6] leading-relaxed">
+                    Sorteio sem repetição e envio de cada resultado pelo WhatsApp. Grátis.
+                  </span>
+                </span>
+              </a>
+            </div>
+          </section>
 
           {/* Quick "Minhas magias" & Referral Bar on Home */}
           <section className="relative z-10 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-2 pb-4">

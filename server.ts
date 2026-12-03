@@ -2787,6 +2787,18 @@ const ROUTE_SEO_META: Record<string, {title: string; description: string; path: 
       'Atendimento direto via WhatsApp e e-mail para recuperar Link Mágico, confirmar Pix via Mercado Pago e ajustar áudio no iPhone Safari ou Android Chrome.',
     path: '/suporte',
   },
+  '/cartoes': {
+    title: 'Cartões de Natal Grátis para Baixar e Enviar no WhatsApp | Noel Chama',
+    description:
+      'Crie cartões de Natal grátis em segundos: escolha entre 6 artes natalinas, escreva sua frase e baixe a imagem PNG ou envie direto no WhatsApp. Sem cadastro.',
+    path: '/cartoes',
+  },
+  '/amigo-secreto': {
+    title: 'Sorteio de Amigo Secreto Grátis pelo WhatsApp | Noel Chama',
+    description:
+      'Sorteio de Amigo Secreto online e grátis: cadastre os nomes, sorteie sem repetição e envie para cada pessoa no WhatsApp, sem baixar app e sem guardar seus dados.',
+    path: '/amigo-secreto',
+  },
 };
 
 function escapeHtmlAttr(value: string): string {
@@ -3499,6 +3511,18 @@ export function createApp() {
     <lastmod>${lastmod}</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>${baseUrl}/cartoes</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>${baseUrl}/amigo-secreto</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
   </url>
 </urlset>
 `;
