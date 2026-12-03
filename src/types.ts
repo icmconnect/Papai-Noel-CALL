@@ -1,5 +1,8 @@
-export type PlanId = '15s' | '30s' | '60s' | 'familia' | 'audio';
+export type PlanId = '15s' | '30s' | '60s' | 'familia' | 'audio' | 'recado' | 'zueira';
 export type FarewellType = 'mamae' | 'duendes' | 'renas' | 'carta';
+export type RecadoTheme = 'classico' | 'neve' | 'dourado' | 'presente';
+export type ZueiraTheme = 'amigo-secreto' | 'trabalho' | 'namoro' | 'churrasco' | 'livre';
+export type CustomAudioMode = 'recado' | 'zueira';
 export type AppScreen =
   | 'home'
   | 'parent'
@@ -9,6 +12,8 @@ export type AppScreen =
   | 'call'
   | 'ended'
   | 'audio-magic'
+  | 'custom-audio'
+  | 'custom-audio-gift'
   | 'my-magics'
   | 'reembolso'
   | 'privacidade'
@@ -135,6 +140,83 @@ export interface PreparedAudioMagic {
   ttsError?: string | null;
   isQuotaError?: boolean;
 }
+
+export interface CustomAudioDraft {
+  mode: CustomAudioMode;
+  recipientName: string;
+  message: string;
+  theme: RecadoTheme;
+  zueiraTheme: ZueiraTheme;
+}
+
+export interface PreparedCustomAudio {
+  mode: CustomAudioMode;
+  planId: PlanId;
+  recipientName: string;
+  message: string;
+  theme?: RecadoTheme;
+  zueiraTheme?: ZueiraTheme;
+  audioText: string;
+  audioBase64: string | null;
+  audioMimeType: string | null;
+  mimeType?: string | null;
+  shareUrl: string;
+  useBrowserFallback?: boolean;
+  voiceSource?: string;
+  ttsError?: string | null;
+  isQuotaError?: boolean;
+  usedFallbackAudio?: boolean;
+}
+
+export interface RecadoThemeOption {
+  id: RecadoTheme;
+  label: string;
+  emoji: string;
+  description: string;
+}
+
+export const RECADO_THEME_OPTIONS: RecadoThemeOption[] = [
+  {
+    id: 'classico',
+    label: 'Clássico',
+    emoji: '🎄',
+    description: 'Meia-noite azul com dourado do Polo Norte.',
+  },
+  {
+    id: 'neve',
+    label: 'Neve',
+    emoji: '❄️',
+    description: 'Gelo prateado e flocos de neve brilhantes.',
+  },
+  {
+    id: 'dourado',
+    label: 'Dourado',
+    emoji: '✨',
+    description: 'Brilho dourado digno de presente especial.',
+  },
+  {
+    id: 'presente',
+    label: 'Presente',
+    emoji: '🎁',
+    description: 'Vermelho e verde de embrulho de Natal.',
+  },
+];
+
+export interface ZueiraThemeOption {
+  id: ZueiraTheme;
+  label: string;
+  emoji: string;
+}
+
+export const ZUEIRA_THEME_OPTIONS: ZueiraThemeOption[] = [
+  {id: 'amigo-secreto', label: 'Amigo Secreto', emoji: '🤫'},
+  {id: 'trabalho', label: 'Trabalho', emoji: '💼'},
+  {id: 'namoro', label: 'Namoro', emoji: '❤️‍🔥'},
+  {id: 'churrasco', label: 'Churrasco', emoji: '🍖'},
+  {id: 'livre', label: 'Livre', emoji: '😎'},
+];
+
+export const CUSTOM_AUDIO_MAX_CHARS = 260;
 
 export interface ChatTurn {
   role: 'santa' | 'child';
@@ -281,6 +363,9 @@ export interface BuyerSummary {
 
 export interface BuyerDetail extends BuyerSummary {
   billingType?: string;
+  adultTermsAccepted?: boolean;
+  adultTermsAcceptedAt?: string;
+  adultTermsAcceptedIp?: string;
   childSubmission?: {
     childName?: string;
     childAge?: string;

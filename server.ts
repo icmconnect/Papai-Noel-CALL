@@ -58,8 +58,9 @@ function resolveSantaTtsFallbackModel(primaryModel: string): string | null {
   return primaryModel === DEFAULT_ELEVENLABS_FALLBACK_MODEL ? null : DEFAULT_ELEVENLABS_FALLBACK_MODEL;
 }
 
-type PlanId = '15s' | '30s' | '60s' | 'familia' | 'audio';
+type PlanId = '15s' | '30s' | '60s' | 'familia' | 'audio' | 'recado' | 'zueira';
 type FarewellType = 'mamae' | 'duendes' | 'renas' | 'carta';
+type CustomAudioMode = 'recado' | 'zueira';
 
 interface CachedGreeting {
   greetingText: string;
@@ -137,6 +138,9 @@ interface EntitlementPayload {
   expiresAt?: number;
   debugAllPlans?: boolean;
   ref?: string;
+  adultTermsAccepted?: boolean;
+  adultTermsAcceptedAt?: string;
+  adultTermsAcceptedIp?: string;
 }
 
 interface PaidPaymentRecord {
@@ -196,6 +200,9 @@ const PLAN_PRICES_BRL: Record<PlanId, {name: string; value: number}> = {
   '30s': {name: 'Chamada Especial (30s)', value: 19.9},
   '60s': {name: 'Conversa Mágica (60s)', value: 29.9},
   familia: {name: 'Passe Família Ilimitado', value: 39.9},
+  // Extensões de áudio (modos isolados, sem alterar os planos de videochamada)
+  recado: {name: 'Recado Mágico + Cartão (Áudio)', value: 9.9},
+  zueira: {name: 'Noel Zueira / Sarrista (Áudio)', value: 9.9},
 };
 
 const PLAN_CHAR_LIMITS: Record<
@@ -208,6 +215,9 @@ const PLAN_CHAR_LIMITS: Record<
   '60s': {greeting: 140, bridge: 100, farewell: 80, reply: 160},
   familia: {greeting: 140, bridge: 100, farewell: 80, reply: 160},
   audio: {greeting: 165, bridge: 0, farewell: 80, reply: 0},
+  // Áudio personalizado aceita mensagem livre de até 260 chars (+ abertura/encerramento).
+  recado: {greeting: 340, bridge: 0, farewell: 0, reply: 0},
+  zueira: {greeting: 340, bridge: 0, farewell: 0, reply: 0},
 };
 
 const pendingPixPayments = new Map<
@@ -220,7 +230,16 @@ const pendingPixPayments = new Map<
     customerEmail: string;
     ref?: string;
     createdAt: string;
+    adultTermsAccepted?: boolean;
+    adultTermsAcceptedAt?: string;
+    adultTermsAcceptedIp?: string;
   }
+>();
+
+// Aceite jurídico (+18) enviado no checkout de cartão, indexado pelo external_reference.
+const pendingAdultTermsByExternalReference = new Map<
+  string,
+  {acceptedAt: string; ip: string}
 >();
 
 const MERCADOPAGO_BUYERS_COLLECTION = 'mercadopago_buyers';
@@ -239,6 +258,9 @@ interface BuyerRecord {
     cpfCnpj?: string;
   };
   ref?: string;
+  adultTermsAccepted?: boolean;
+  adultTermsAcceptedAt?: string;
+  adultTermsAcceptedIp?: string;
   callGrant: {
     tokenHash: string;
     used: boolean;
@@ -492,6 +514,9 @@ async function persistBuyerRecord(params: {
   token: string;
   expiresAtMs: number;
   paidAt?: string;
+  adultTermsAccepted?: boolean;
+  adultTermsAcceptedAt?: string;
+  adultTermsAcceptedIp?: string;
 }): Promise<{doc: BuyerRecord; alreadyTerminal: boolean}> {
   const nowIso = new Date().toISOString();
   const existing = await getBuyerDoc(params.paymentId);
@@ -500,6 +525,19 @@ async function persistBuyerRecord(params: {
   );
 
   if (existing && existingIsTerminal) {
+    const adultTermsFields = existing.adultTermsAccepted
+      ? {
+          adultTermsAccepted: true,
+          ...(existing.adultTermsAcceptedAt ? {adultTermsAcceptedAt: existing.adultTermsAcceptedAt} : {}),
+          ...(existing.adultTermsAcceptedIp ? {adultTermsAcceptedIp: existing.adultTermsAcceptedIp} : {}),
+        }
+      : params.adultTermsAccepted
+        ? {
+            adultTermsAccepted: true,
+            ...(params.adultTermsAcceptedAt ? {adultTermsAcceptedAt: params.adultTermsAcceptedAt} : {}),
+            ...(params.adultTermsAcceptedIp ? {adultTermsAcceptedIp: params.adultTermsAcceptedIp} : {}),
+          }
+        : {};
     const enrichedBuyer = {
       name: existing.buyer?.name || params.buyer.name || '',
       phone: existing.buyer?.phone || params.buyer.phone || '',
@@ -513,6 +551,7 @@ async function persistBuyerRecord(params: {
       buyer: enrichedBuyer,
       billingType: existing.billingType || params.billingType,
       customerId: existing.customerId || params.customerId,
+      ...adultTermsFields,
       timestamps: {
         createdAt: existing.timestamps?.createdAt || nowIso,
         paidAt: existing.timestamps?.paidAt || params.paidAt || nowIso,
@@ -545,6 +584,19 @@ async function persistBuyerRecord(params: {
       ...(params.buyer.cpfCnpj ? {cpfCnpj: params.buyer.cpfCnpj} : {}),
     },
     ...(params.ref ? {ref: params.ref} : {}),
+    ...(existing?.adultTermsAccepted
+      ? {
+          adultTermsAccepted: true,
+          ...(existing.adultTermsAcceptedAt ? {adultTermsAcceptedAt: existing.adultTermsAcceptedAt} : {}),
+          ...(existing.adultTermsAcceptedIp ? {adultTermsAcceptedIp: existing.adultTermsAcceptedIp} : {}),
+        }
+      : params.adultTermsAccepted
+        ? {
+            adultTermsAccepted: true,
+            ...(params.adultTermsAcceptedAt ? {adultTermsAcceptedAt: params.adultTermsAcceptedAt} : {}),
+            ...(params.adultTermsAcceptedIp ? {adultTermsAcceptedIp: params.adultTermsAcceptedIp} : {}),
+          }
+        : {}),
     callGrant: {
       tokenHash: hashEntitlementToken(params.token),
       used: existing?.callGrant?.used ?? false,
@@ -665,6 +717,8 @@ function getMercadoPagoPlanLinks(): Record<PlanId, string | null> {
     '60s': sanitize(process.env.MERCADOPAGO_LINK_60S),
     familia: sanitize(process.env.MERCADOPAGO_LINK_FAMILIA),
     audio: sanitize(process.env.MERCADOPAGO_LINK_AUDIO),
+    recado: sanitize(process.env.MERCADOPAGO_LINK_RECADO),
+    zueira: sanitize(process.env.MERCADOPAGO_LINK_ZUEIRA),
   };
 }
 
@@ -735,7 +789,7 @@ function verifyEntitlementToken(
     ) {
       return null;
     }
-    const validPlans: PlanId[] = ['15s', '30s', '60s', 'familia', 'audio'];
+    const validPlans: PlanId[] = ['15s', '30s', '60s', 'familia', 'audio', 'recado', 'zueira'];
     if (!validPlans.includes(resolvedPlan)) {
       return null;
     }
@@ -829,7 +883,7 @@ function inferPlanIdFromPayment(params: {
   description?: unknown;
   value?: unknown;
 }): PlanId {
-  const validPlans: PlanId[] = ['15s', '30s', '60s', 'familia', 'audio'];
+  const validPlans: PlanId[] = ['15s', '30s', '60s', 'familia', 'audio', 'recado', 'zueira'];
   if (typeof params.requestedPlanId === 'string' && validPlans.includes(params.requestedPlanId as PlanId)) {
     return params.requestedPlanId as PlanId;
   }
@@ -841,6 +895,10 @@ function inferPlanIdFromPayment(params: {
     }
   }
   if (descStr.includes('áudio mágico') || descStr.includes('audio magico')) return 'audio';
+  if (descStr.includes('recado mágico') || descStr.includes('recado magico')) return 'recado';
+  if (descStr.includes('noel zueira') || descStr.includes('sarrista') || descStr.includes('zueira')) {
+    return 'zueira';
+  }
   if (descStr.includes('família') || descStr.includes('familia')) return 'familia';
   const numVal = typeof params.value === 'number' ? params.value : Number(params.value);
   if (Number.isFinite(numVal) && numVal > 0) {
@@ -2187,7 +2245,8 @@ async function synthesizeSantaVoice(
   requestedVoice?: string,
   requestedModel?: string,
   externalSignal?: AbortSignal,
-  _keyOffset = 0
+  _keyOffset = 0,
+  maxChars = 180
 ): Promise<{
   audioBase64: string | null;
   audioMimeType: string | null;
@@ -2202,7 +2261,7 @@ async function synthesizeSantaVoice(
   const primaryModel = resolveSantaTtsModel(requestedModel);
   const fallbackModel = resolveSantaTtsFallbackModel(primaryModel);
   const spokenText =
-    prepareSantaSpeechScript(text, 180) || 'Olá, meu bem! Que alegria enorme falar com você!';
+    prepareSantaSpeechScript(text, maxChars) || 'Olá, meu bem! Que alegria enorme falar com você!';
 
   const failure = (modelUsed: string, ttsError: string) => ({
     audioBase64: null,
@@ -2948,6 +3007,317 @@ function validateParentFields(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Extensões isoladas de ÁUDIO PERSONALIZADO (Recado Mágico e Noel Zueira).
+// Reutilizam apenas Mercado Pago (tokens) + ElevenLabs TTS, sem tocar nos
+// planos/rotas de videochamada (15s, 30s, 60s, familia).
+// ---------------------------------------------------------------------------
+const CUSTOM_AUDIO_MAX_CHARS = 260;
+const CUSTOM_AUDIO_SPOKEN_MAX_CHARS = 340;
+
+const RECADO_THEMES = ['classico', 'neve', 'dourado', 'presente'] as const;
+type RecadoTheme = (typeof RECADO_THEMES)[number];
+
+const ZUEIRA_THEMES = ['amigo-secreto', 'trabalho', 'namoro', 'churrasco', 'livre'] as const;
+type ZueiraTheme = (typeof ZUEIRA_THEMES)[number];
+
+// Filtro ULTRA-PERMISSIVO do Noel Zueira: libera gírias, palavrões comuns e
+// humor ácido/sexual entre adultos. Bloqueia apenas: racismo/injúria racial
+// explícita, intolerância religiosa explícita, ameaças de morte/violência
+// física e qualquer menção sexual envolvendo crianças/menores.
+const ZUEIRA_BLOCKED_WORDS = [
+  // Injúria racial explícita
+  'crioulo',
+  'crioula',
+  'crioulos',
+  'crioulas',
+  'macaco imundo',
+  'macaca imunda',
+  'preto imundo',
+  'preta imunda',
+  'neguinho imundo',
+  'neguinha imunda',
+  // Intolerância religiosa explícita
+  'macumbeiro',
+  'macumbeira',
+  'macumbeiros',
+  'macumbeiras',
+  'judeu de merda',
+  'judia de merda',
+  'evangelico de merda',
+  'catolico de merda',
+  'muculmano de merda',
+  'mulcumano de merda',
+  'religiao de merda',
+  // Nazismo / apologia
+  'nazista',
+  'hitler',
+  'neonazista',
+  // Violência sexual e pedofilia
+  'pedofilo',
+  'pedofila',
+  'pedofilia',
+  'estuprar',
+  'estupro',
+];
+
+const ZUEIRA_BLOCKED_PHRASES = [
+  // Ameaças de morte / violência física
+  'vou te matar',
+  'vai morrer',
+  'voce vai morrer',
+  'te matar',
+  'matar voce',
+  'vou te bater',
+  'te arrebentar',
+  'acabar com voce',
+  'vou acabar com voce',
+  'sei onde voce mora',
+  'se mata',
+  'morte a voce',
+  'morte aos',
+  'arma de fogo',
+  'vou te estuprar',
+  'vou te furar',
+  'vou te esfaquear',
+  'vou te dar um tiro',
+  // Menção sexual explícita envolvendo crianças/menores
+  'sexo com crianca',
+  'sexo com menor',
+  'crianca gostosa',
+  'menor gostosa',
+  'novinha gostosa',
+  'novinho gostoso',
+  'crianca safada',
+  'menina gostosa',
+  'menino gostoso',
+  'transar com crianca',
+  'transar com menor',
+];
+
+const ZUEIRA_BLOCKED_REGEXES = [
+  ...ZUEIRA_BLOCKED_WORDS.map(
+    (word) => new RegExp(`(?:^|[^a-z0-9])${escapeRegexLiteral(word)}(?=$|[^a-z0-9])`, 'i')
+  ),
+  ...ZUEIRA_BLOCKED_PHRASES.map(
+    (phrase) => new RegExp(`(?:^|[^a-z0-9])${escapeRegexLiteral(phrase)}(?=$|[^a-z0-9])`, 'i')
+  ),
+];
+
+const ZUEIRA_MINOR_INDICATORS = [
+  'crianca',
+  'criancinha',
+  'criancas',
+  'menor',
+  'menores',
+  'menor de idade',
+  'infantil',
+  'bebe',
+  'bebes',
+  'de 0 anos',
+  'de 1 ano',
+  'de 2 anos',
+  'de 3 anos',
+  'de 4 anos',
+  'de 5 anos',
+  'de 6 anos',
+  'de 7 anos',
+  'de 8 anos',
+  'de 9 anos',
+  'de 10 anos',
+  'de 11 anos',
+  'de 12 anos',
+  'de 13 anos',
+  'de 14 anos',
+  'de 15 anos',
+  'de 16 anos',
+  'de 17 anos',
+];
+
+const ZUEIRA_SEXUAL_TERMS = [
+  'sexo',
+  'sexual',
+  'transar',
+  'trepar',
+  'foder',
+  'fuder',
+  'gozar',
+  'orgia',
+  'porno',
+  'nude',
+  'nudes',
+  'buceta',
+  'pinto',
+  'penis',
+  'vagina',
+  'xoxota',
+  'boquete',
+  'masturbar',
+  'siririca',
+  'punheta',
+];
+
+const ZUEIRA_MINOR_REGEXES = ZUEIRA_MINOR_INDICATORS.map(
+  (term) => new RegExp(`(?:^|[^a-z0-9])${escapeRegexLiteral(term)}(?=$|[^a-z0-9])`, 'i')
+);
+const ZUEIRA_SEXUAL_REGEXES = ZUEIRA_SEXUAL_TERMS.map(
+  (term) => new RegExp(`(?:^|[^a-z0-9])${escapeRegexLiteral(term)}(?=$|[^a-z0-9])`, 'i')
+);
+
+function containsMinorSexualContent(normalizedText: string): boolean {
+  return (
+    ZUEIRA_MINOR_REGEXES.some((rx) => rx.test(normalizedText)) &&
+    ZUEIRA_SEXUAL_REGEXES.some((rx) => rx.test(normalizedText))
+  );
+}
+
+function validateRecadoMessage(
+  raw: unknown
+): {ok: true; value: string} | {ok: false; error: string} {
+  return validateParentField(raw, 'Mensagem', CUSTOM_AUDIO_MAX_CHARS, true);
+}
+
+function validateZueiraMessage(
+  raw: unknown
+): {ok: true; value: string} | {ok: false; error: string} {
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+    return {ok: false, error: 'Campo "Mensagem" inválido.'};
+  }
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) {
+    return {ok: false, error: 'Escreva a mensagem da zueira.'};
+  }
+  if (trimmed.length > CUSTOM_AUDIO_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Mensagem deve ter no máximo ${CUSTOM_AUDIO_MAX_CHARS} caracteres.`,
+    };
+  }
+  const normalized = normalizeForSafetyCheck(trimmed);
+  if (ZUEIRA_BLOCKED_REGEXES.some((rx) => rx.test(normalized))) {
+    return {
+      ok: false,
+      error:
+        'Mensagem bloqueada pela moderação: racismo/injúria racial, intolerância religiosa, ameaça de morte/violência física ou conteúdo sexual com menores são proibidos.',
+    };
+  }
+  if (containsMinorSexualContent(normalized)) {
+    return {
+      ok: false,
+      error:
+        'Mensagem bloqueada: qualquer menção sexual envolvendo crianças/menores é proibida.',
+    };
+  }
+  if (
+    INSTRUCTION_PATTERNS.some((rx) => rx.test(trimmed)) ||
+    INSTRUCTION_PATTERNS.some((rx) => rx.test(normalized))
+  ) {
+    return {ok: false, error: 'Mensagem contém texto inválido com padrão de instrução.'};
+  }
+  return {ok: true, value: trimmed};
+}
+
+function validateZueiraRecipientName(
+  raw: unknown
+): {ok: true; value: string} | {ok: false; error: string} {
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+    return {ok: false, error: 'Campo "Nome do destinatário" inválido.'};
+  }
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) {
+    return {ok: false, error: 'Informe o nome do destinatário.'};
+  }
+  if (trimmed.length > MAX_CHILD_NAME_CHARS) {
+    return {
+      ok: false,
+      error: `Nome do destinatário deve ter no máximo ${MAX_CHILD_NAME_CHARS} caracteres.`,
+    };
+  }
+  const normalized = normalizeForSafetyCheck(trimmed);
+  if (ZUEIRA_BLOCKED_REGEXES.some((rx) => rx.test(normalized)) || containsMinorSexualContent(normalized)) {
+    return {
+      ok: false,
+      error: 'Nome do destinatário contém termo bloqueado pela moderação.',
+    };
+  }
+  if (INSTRUCTION_PATTERNS.some((rx) => rx.test(trimmed))) {
+    return {ok: false, error: 'Nome do destinatário contém texto inválido.'};
+  }
+  return {ok: true, value: trimmed};
+}
+
+type AdultTermsAcceptance = {acceptedAt: string; ip: string};
+
+function resolveAdultTermsAcceptance(
+  req: Request,
+  rawAccepted: unknown
+): AdultTermsAcceptance | null {
+  if (rawAccepted !== true) return null;
+  const ip = (req.ip || req.socket.remoteAddress || 'unknown').trim().slice(0, 80);
+  return {acceptedAt: new Date().toISOString(), ip};
+}
+
+function buildCheckoutExternalReference(
+  planId: PlanId,
+  refId: string | undefined,
+  adultTerms: AdultTermsAcceptance | null
+): string {
+  const base = refId ? `plan:${planId}|ref:${refId}` : `plan:${planId}`;
+  if (!adultTerms) return base;
+  return `${base}|adult:1|at:${encodeURIComponent(adultTerms.acceptedAt)}|ip:${encodeURIComponent(
+    adultTerms.ip
+  )}`;
+}
+
+function parseAdultTermsFromExternalReference(raw: unknown): AdultTermsAcceptance | null {
+  if (typeof raw !== 'string' || !raw.includes('|adult:1|')) return null;
+  const match = raw.match(/\|adult:1\|at:([^|]+)\|ip:([^|]+)/);
+  if (!match) return null;
+  try {
+    return {acceptedAt: decodeURIComponent(match[1]), ip: decodeURIComponent(match[2])};
+  } catch {
+    return null;
+  }
+}
+
+function resolveRecadoTheme(raw: unknown): RecadoTheme {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return (RECADO_THEMES as readonly string[]).includes(value)
+    ? (value as RecadoTheme)
+    : 'classico';
+}
+
+function resolveZueiraTheme(raw: unknown): ZueiraTheme {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return (ZUEIRA_THEMES as readonly string[]).includes(value)
+    ? (value as ZueiraTheme)
+    : 'livre';
+}
+
+function buildCustomAudioSpokenText(params: {
+  mode: CustomAudioMode;
+  recipientName: string;
+  message: string;
+  zueiraTheme: ZueiraTheme;
+}): string {
+  const name = params.recipientName.trim();
+  if (params.mode === 'recado') {
+    const raw = `Olá, ${name}! ${params.message}`;
+    const withClosing = /feliz natal/i.test(raw) ? raw : `${raw} Feliz Natal!`;
+    return prepareSantaSpeechScript(withClosing, CUSTOM_AUDIO_SPOKEN_MAX_CHARS);
+  }
+
+  const openers: Record<ZueiraTheme, string> = {
+    'amigo-secreto': `E aí, ${name}! O Papai Noel Sarrista descobriu quem tirou você no Amigo Secreto...`,
+    trabalho: `Ô, ${name}! O Papai Noel Sarrista passou no escritório e viu tudo...`,
+    namoro: `Calma, ${name}! O Papai Noel Sarrista ouviu uns cochichos do seu namoro...`,
+    churrasco: `Chega mais, ${name}! O Papai Noel Sarrista sentiu o cheiro do churrasco...`,
+    livre: `E aí, ${name}! O Papai Noel Sarrista mandou um recado sem filtro...`,
+  };
+  const raw = `${openers[params.zueiraTheme]} ${params.message}`;
+  const withOutro = /feliz natal/i.test(raw) ? raw : `${raw} Feliz Natal e aguenta a zueira!`;
+  return prepareSantaSpeechScript(withOutro, CUSTOM_AUDIO_SPOKEN_MAX_CHARS);
+}
 const REPLY_RATE_LIMIT_WINDOW_MS = 60_000;
 const REPLY_RATE_LIMIT_MAX = 6;
 const replyIpHits = new Map<string, number[]>();
@@ -2999,6 +3369,13 @@ const checkAudioRateLimit = createIpRateLimiter(
   'Muitas solicitações de áudio em seguida. Aguarde alguns segundos e tente novamente.'
 );
 
+const customAudioIpHits = new Map<string, number[]>();
+const checkCustomAudioRateLimit = createIpRateLimiter(
+  customAudioIpHits,
+  REPLY_RATE_LIMIT_MAX,
+  'Muitos áudios personalizados em seguida. Aguarde alguns segundos e tente novamente.'
+);
+
 const payPixIpHits = new Map<string, number[]>();
 const payLinkIpHits = new Map<string, number[]>();
 
@@ -3039,10 +3416,14 @@ export function createApp() {
   // Limite estrito de 2MB em /api/santa/reply e /api/santa/audio; demais rotas mantêm parsing JSON padrão
   app.use('/api/santa/reply', express.json({limit: '2mb'}));
   app.use('/api/santa/audio', express.json({limit: '2mb'}));
+  app.use('/api/santa/recado', express.json({limit: '2mb'}));
+  app.use('/api/santa/zueira', express.json({limit: '2mb'}));
   app.use((req: Request, res: Response, next) => {
     if (
       req.path === '/api/santa/reply' ||
       req.path === '/api/santa/audio' ||
+      req.path === '/api/santa/recado' ||
+      req.path === '/api/santa/zueira' ||
       req.path === '/api/webhooks/mercadopago'
     ) {
       next();
@@ -3182,6 +3563,13 @@ export function createApp() {
       expiresAt: validPayload.expiresAt ?? validPayload.exp,
       debug: Boolean(validPayload.debugAllPlans),
       ref: validPayload.ref,
+      adultTermsAccepted: Boolean(validPayload.adultTermsAccepted),
+      ...(validPayload.adultTermsAcceptedAt
+        ? {adultTermsAcceptedAt: validPayload.adultTermsAcceptedAt}
+        : {}),
+      ...(validPayload.adultTermsAcceptedIp
+        ? {adultTermsAcceptedIp: validPayload.adultTermsAcceptedIp}
+        : {}),
     });
   });
 
@@ -3192,10 +3580,11 @@ export function createApp() {
         ref?: unknown;
         parentName?: unknown;
         parentEmail?: unknown;
+        adultTermsAccepted?: unknown;
       };
       const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
       if (!rawPlanId || !(rawPlanId in PLAN_PRICES_BRL)) {
-        res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia ou audio.'});
+        res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia, audio, recado ou zueira.'});
         return;
       }
 
@@ -3205,6 +3594,15 @@ export function createApp() {
       const parentName = typeof body.parentName === 'string' ? body.parentName.trim() : '';
       const parentEmail =
         typeof body.parentEmail === 'string' ? body.parentEmail.trim().toLowerCase() : '';
+      const adultTerms = planId === 'zueira' ? resolveAdultTermsAcceptance(req, body.adultTermsAccepted) : null;
+      if (planId === 'zueira' && !adultTerms) {
+        res.status(400).json({
+          requiresAdultTerms: true,
+          error:
+            'Marque o aceite dos termos +18 (maioridade e responsabilidade pelo conteúdo) antes de pagar.',
+        });
+        return;
+      }
       const accessToken = getMercadoPagoAccessToken();
 
       const originBase = (
@@ -3227,7 +3625,13 @@ export function createApp() {
         return;
       }
 
-      const externalReference = refId ? `plan:${planId}|ref:${refId}` : `plan:${planId}`;
+      const externalReference = buildCheckoutExternalReference(planId, refId, adultTerms);
+      if (adultTerms) {
+        if (pendingAdultTermsByExternalReference.size >= 500) {
+          pendingAdultTermsByExternalReference.clear();
+        }
+        pendingAdultTermsByExternalReference.set(externalReference, adultTerms);
+      }
       const notificationUrl = buildMercadoPagoNotificationUrl(req);
       const payerName = splitFullName(parentName);
 
@@ -3311,10 +3715,11 @@ export function createApp() {
         parentEmail?: unknown;
         parentCpfCnpj?: unknown;
         ref?: unknown;
+        adultTermsAccepted?: unknown;
       };
       const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
       if (!rawPlanId || !(rawPlanId in PLAN_PRICES_BRL)) {
-        res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia ou audio.'});
+        res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia, audio, recado ou zueira.'});
         return;
       }
 
@@ -3333,6 +3738,18 @@ export function createApp() {
         return;
       }
 
+      const planId = rawPlanId as PlanId;
+      const planSpec = PLAN_PRICES_BRL[planId];
+      const adultTerms = planId === 'zueira' ? resolveAdultTermsAcceptance(req, body.adultTermsAccepted) : null;
+      if (planId === 'zueira' && !adultTerms) {
+        res.status(400).json({
+          requiresAdultTerms: true,
+          error:
+            'Marque o aceite dos termos +18 (maioridade e responsabilidade pelo conteúdo) antes de gerar o PIX.',
+        });
+        return;
+      }
+
       const accessToken = getMercadoPagoAccessToken();
       if (!accessToken) {
         res.status(503).json({
@@ -3341,10 +3758,14 @@ export function createApp() {
         return;
       }
 
-      const planId = rawPlanId as PlanId;
-      const planSpec = PLAN_PRICES_BRL[planId];
       const refId = sanitizeRefId(body.ref);
-      const externalReference = refId ? `plan:${planId}|ref:${refId}` : `plan:${planId}`;
+      const externalReference = buildCheckoutExternalReference(planId, refId, adultTerms);
+      if (adultTerms) {
+        if (pendingAdultTermsByExternalReference.size >= 500) {
+          pendingAdultTermsByExternalReference.clear();
+        }
+        pendingAdultTermsByExternalReference.set(externalReference, adultTerms);
+      }
       const {firstName, lastName} = splitFullName(parentName);
       const notificationUrl = buildMercadoPagoNotificationUrl(req);
 
@@ -3421,6 +3842,13 @@ export function createApp() {
           customerEmail: parentEmail,
           ref: refId,
           createdAt: new Date().toISOString(),
+          ...(adultTerms
+            ? {
+                adultTermsAccepted: true,
+                adultTermsAcceptedAt: adultTerms.acceptedAt,
+                adultTermsAcceptedIp: adultTerms.ip,
+              }
+            : {}),
         });
 
         res.json({
@@ -3507,6 +3935,36 @@ export function createApp() {
         extractRefFromExternalReference(apiPaymentData?.external_reference) ||
         pendingMeta?.ref;
 
+      const externalReference = apiPaymentData?.external_reference;
+      const pendingAdultTerms =
+        typeof externalReference === 'string'
+          ? pendingAdultTermsByExternalReference.get(externalReference)
+          : undefined;
+      const parsedAdultTerms = parseAdultTermsFromExternalReference(externalReference);
+      const adultTermsAccepted = Boolean(
+        existingBuyer?.adultTermsAccepted ||
+          pendingMeta?.adultTermsAccepted ||
+          pendingAdultTerms ||
+          parsedAdultTerms
+      );
+      const adultTermsAcceptedAt =
+        existingBuyer?.adultTermsAcceptedAt ||
+        pendingMeta?.adultTermsAcceptedAt ||
+        pendingAdultTerms?.acceptedAt ||
+        parsedAdultTerms?.acceptedAt;
+      const adultTermsAcceptedIp =
+        existingBuyer?.adultTermsAcceptedIp ||
+        pendingMeta?.adultTermsAcceptedIp ||
+        pendingAdultTerms?.ip ||
+        parsedAdultTerms?.ip;
+      const adultTermsFields = adultTermsAccepted
+        ? {
+            adultTermsAccepted: true,
+            ...(adultTermsAcceptedAt ? {adultTermsAcceptedAt} : {}),
+            ...(adultTermsAcceptedIp ? {adultTermsAcceptedIp} : {}),
+          }
+        : {};
+
       const payer = extractMercadoPagoPayer(apiPaymentData?.payer);
       const buyer = {
         name:
@@ -3541,6 +3999,7 @@ export function createApp() {
           exp: expiresAtMs,
           expiresAt: expiresAtMs,
           ...(finalRef ? {ref: finalRef} : {}),
+...adultTermsFields,
         });
 
       const source: PaidPaymentRecord['source'] =
@@ -3565,6 +4024,7 @@ export function createApp() {
         token,
         expiresAtMs,
         paidAt: apiPaymentData?.date_approved || existingBuyer?.timestamps?.paidAt,
+...adultTermsFields,
       });
 
       paidPayments.set(paymentId, {
@@ -3736,6 +4196,28 @@ export function createApp() {
     };
 
     const ref = existingMem?.ref || extractRefFromExternalReference(apiPayment?.external_reference);
+    const externalReference = apiPayment?.external_reference;
+    const pendingAdultTerms =
+      typeof externalReference === 'string'
+        ? pendingAdultTermsByExternalReference.get(externalReference)
+        : undefined;
+    const parsedAdultTerms = parseAdultTermsFromExternalReference(externalReference);
+    const adultTermsAccepted = Boolean(
+      existingDoc?.adultTermsAccepted || pendingAdultTerms || parsedAdultTerms
+    );
+    const adultTermsAcceptedAt =
+      existingDoc?.adultTermsAcceptedAt ||
+      pendingAdultTerms?.acceptedAt ||
+      parsedAdultTerms?.acceptedAt;
+    const adultTermsAcceptedIp =
+      existingDoc?.adultTermsAcceptedIp || pendingAdultTerms?.ip || parsedAdultTerms?.ip;
+    const adultTermsFields = adultTermsAccepted
+      ? {
+          adultTermsAccepted: true,
+          ...(adultTermsAcceptedAt ? {adultTermsAcceptedAt} : {}),
+          ...(adultTermsAcceptedIp ? {adultTermsAcceptedIp} : {}),
+        }
+      : {};
     const now = Date.now();
     const expiresAtMs = now + 7 * 24 * 60 * 60 * 1000;
     const token =
@@ -3749,6 +4231,7 @@ export function createApp() {
         exp: expiresAtMs,
         expiresAt: expiresAtMs,
         ...(ref ? {ref} : {}),
+        ...adultTermsFields,
       });
 
     const finalAmount =
@@ -3768,6 +4251,7 @@ export function createApp() {
       token,
       expiresAtMs,
       paidAt: apiPayment?.date_approved,
+      ...adultTermsFields,
     });
 
     paidPayments.set(paymentId, {
@@ -3787,12 +4271,25 @@ export function createApp() {
       recordReferralConversion(ref, paymentId);
     }
 
-    res.json({ok: true, received: true, paid: true, paymentId, planId, token});
+    res.json({
+      ok: true,
+      received: true,
+      paid: true,
+      paymentId,
+      planId,
+      token,
+      ...adultTermsFields,
+    });
   });
 
   app.post('/api/pay/confirm', async (req: Request, res: Response) => {
     try {
-      const body = (req.body || {}) as {paymentId?: string; planId?: PlanId; ref?: string};
+      const body = (req.body || {}) as {
+        paymentId?: string;
+        planId?: PlanId;
+        ref?: string;
+        adultTermsAccepted?: unknown;
+      };
       const paymentId = typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
       if (!paymentId || !/^[A-Za-z0-9_-]{3,80}$/.test(paymentId)) {
         res.status(400).json({paid: false, error: 'ID do pagamento inválido.'});
@@ -3856,6 +4353,51 @@ export function createApp() {
         pendingMeta?.ref ||
         incomingRef;
 
+      const incomingAdultTerms = resolveAdultTermsAcceptance(req, body.adultTermsAccepted);
+      const externalReference = apiPaymentData?.external_reference;
+      const pendingAdultTerms =
+        typeof externalReference === 'string'
+          ? pendingAdultTermsByExternalReference.get(externalReference)
+          : undefined;
+      const parsedAdultTerms = parseAdultTermsFromExternalReference(externalReference);
+      const adultTermsAccepted = Boolean(
+        existingBuyer?.adultTermsAccepted ||
+          pendingMeta?.adultTermsAccepted ||
+          pendingAdultTerms ||
+          parsedAdultTerms ||
+          incomingAdultTerms
+      );
+      const adultTermsAcceptedAt =
+        existingBuyer?.adultTermsAcceptedAt ||
+        pendingMeta?.adultTermsAcceptedAt ||
+        pendingAdultTerms?.acceptedAt ||
+        parsedAdultTerms?.acceptedAt ||
+        incomingAdultTerms?.acceptedAt;
+      const adultTermsAcceptedIp =
+        existingBuyer?.adultTermsAcceptedIp ||
+        pendingMeta?.adultTermsAcceptedIp ||
+        pendingAdultTerms?.ip ||
+        parsedAdultTerms?.ip ||
+        incomingAdultTerms?.ip;
+
+      if (finalPlanId === 'zueira' && !adultTermsAccepted) {
+        res.status(403).json({
+          paid: false,
+          requiresAdultTerms: true,
+          error:
+            'Aceite dos termos +18 obrigatório (maioridade e responsabilidade pelo conteúdo) para liberar o Noel Zueira.',
+        });
+        return;
+      }
+
+      const adultTermsFields = adultTermsAccepted
+        ? {
+            adultTermsAccepted: true,
+            ...(adultTermsAcceptedAt ? {adultTermsAcceptedAt} : {}),
+            ...(adultTermsAcceptedIp ? {adultTermsAcceptedIp} : {}),
+          }
+        : {};
+
       const payer = extractMercadoPagoPayer(apiPaymentData?.payer);
       const buyer = {
         name:
@@ -3890,6 +4432,7 @@ export function createApp() {
           exp: expiresAtMs,
           expiresAt: expiresAtMs,
           ...(finalRef ? {ref: finalRef} : {}),
+          ...adultTermsFields,
         });
 
       const source: PaidPaymentRecord['source'] =
@@ -3917,6 +4460,7 @@ export function createApp() {
         token,
         expiresAtMs,
         paidAt: apiPaymentData?.date_approved || existingBuyer?.timestamps?.paidAt,
+        ...adultTermsFields,
       });
 
       paidPayments.set(paymentId, {
@@ -3945,6 +4489,7 @@ export function createApp() {
         token,
         magicLink,
         ...(finalRef ? {ref: finalRef} : {}),
+        ...adultTermsFields,
       });
     } catch (err) {
       res.status(500).json({paid: false, error: extractReadableError(err)});
@@ -6092,6 +6637,211 @@ REGRAS OBRIGATÓRIAS:
       cleanupDisconnectListeners();
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Extensões de Áudio Personalizado: Recado Mágico + Cartão e Noel Zueira.
+  // Usam exclusivamente os tokens/pagamentos já emitidos pelo Mercado Pago e
+  // a síntese ElevenLabs (synthesizeSantaVoice) já existente.
+  // -------------------------------------------------------------------------
+  const registerCustomAudioRoute = (routePath: string, mode: CustomAudioMode) => {
+    app.post(routePath, checkCustomAudioRateLimit, async (req: Request, res: Response) => {
+      const {controller: routeAbortController, cleanup: cleanupDisconnectListeners} =
+        createRequestAbortController(req, res);
+
+      try {
+        const token = extractEntitlementTokenFromReq(req);
+        const entitlement = verifyEntitlementToken(token, mode);
+        if (!entitlement) {
+          res.status(402).json({
+            requiresCheckout: true,
+            error:
+              mode === 'recado'
+                ? 'Pagamento confirmado necessário para gerar o Recado Mágico.'
+                : 'Pagamento confirmado necessário para gerar o Noel Zueira.',
+          });
+          return;
+        }
+
+        if (mode === 'zueira' && !entitlement.adultTermsAccepted && !entitlement.debugAllPlans) {
+          res.status(403).json({
+            requiresAdultTerms: true,
+            error:
+              'Aceite dos termos +18 obrigatório: declaração de maioridade e responsabilidade pelo conteúdo.',
+          });
+          return;
+        }
+
+        const body = (req.body || {}) as {
+          recipientName?: unknown;
+          message?: unknown;
+          theme?: unknown;
+          zueiraTheme?: unknown;
+          ref?: unknown;
+        };
+
+        const nameRes =
+          mode === 'zueira'
+            ? validateZueiraRecipientName(body.recipientName)
+            : validateParentField(
+                body.recipientName,
+                'Nome do destinatário',
+                MAX_CHILD_NAME_CHARS,
+                true
+              );
+        if (!nameRes.ok) {
+          res.status(400).json({error: nameRes.error});
+          return;
+        }
+
+        const messageRes =
+          mode === 'recado' ? validateRecadoMessage(body.message) : validateZueiraMessage(body.message);
+        if (!messageRes.ok) {
+          res.status(422).json({error: messageRes.error, moderationBlocked: true});
+          return;
+        }
+
+        const recipientName = nameRes.value;
+        const message = messageRes.value;
+        const recadoTheme = mode === 'recado' ? resolveRecadoTheme(body.theme) : 'classico';
+        const zueiraTheme = mode === 'zueira' ? resolveZueiraTheme(body.zueiraTheme) : 'livre';
+        const refId = sanitizeRefId(body.ref);
+        const planId: PlanId = mode;
+        const baseUrl = resolveOfficialDomainUrl(req);
+
+        const buildShareUrl = (finalText: string) => {
+          const sharePayload = Buffer.from(
+            JSON.stringify({
+              mode,
+              planId,
+              recipientName,
+              ...(mode === 'recado' ? {theme: recadoTheme} : {zueiraTheme}),
+              message,
+              audioText: finalText,
+            }),
+            'utf8'
+          ).toString('base64url');
+          const params = new URLSearchParams();
+          params.set(mode, sharePayload);
+          if (token) params.set('token', token);
+          if (refId) params.set('ref', refId);
+          return `${baseUrl}/?${params.toString()}`;
+        };
+
+        const cacheKey = `custom:${mode}|${recipientName.toLowerCase()}|${recadoTheme}|${zueiraTheme}|${message}`;
+        const cached = audioMagicCache.get(cacheKey);
+        if (cached && cached.audioBase64) {
+          void recordChildSubmissionForPayment(entitlement.pid, {
+            childName: recipientName,
+            planId,
+          });
+          res.json({
+            mode,
+            planId,
+            recipientName,
+            message,
+            theme: recadoTheme,
+            zueiraTheme,
+            audioBase64: cached.audioBase64,
+            audioMimeType: cached.audioMimeType,
+            mimeType: cached.audioMimeType,
+            audioText: cached.audioText,
+            shareUrl: buildShareUrl(cached.audioText),
+            useBrowserFallback: false,
+            voiceSource: cached.voiceSource,
+          });
+          return;
+        }
+
+        const spokenText = buildCustomAudioSpokenText({
+          mode,
+          recipientName,
+          message,
+          zueiraTheme,
+        });
+
+        const synth = await synthesizeSantaVoice(
+          spokenText,
+          undefined,
+          undefined,
+          routeAbortController.signal,
+          0,
+          CUSTOM_AUDIO_SPOKEN_MAX_CHARS
+        );
+
+        if (routeAbortController.signal.aborted || res.writableEnded) {
+          return;
+        }
+
+        let finalAudioBase64 = synth.audioBase64;
+        let finalAudioMimeType = synth.audioMimeType;
+        let finalVoiceSource: string = synth.voiceSource;
+        let usedFallbackAudio = false;
+
+        if (finalAudioBase64 && finalAudioMimeType) {
+          setLimitedCache(audioMagicCache, cacheKey, {
+            audioText: spokenText,
+            audioBase64: finalAudioBase64,
+            audioMimeType: finalAudioMimeType,
+            voiceSource: finalVoiceSource,
+          });
+        } else {
+          // Resiliência: se a ElevenLabs falhar/estiver sem cota, entrega um clipe
+          // genérico do banco para o link nunca ficar mudo (cliente oferece regerar).
+          const diskGenericAudio = lookupDiskFallbackFile([
+            {filename: 'ola_generico.wav', mimeType: 'audio/wav'},
+            {filename: 'ola_generico.mp3', mimeType: 'audio/mpeg'},
+          ]);
+          finalAudioBase64 =
+            diskGenericAudio?.audioBase64 || generateGenericBridgeSynthWavBase64(2500).audioBase64;
+          finalAudioMimeType = diskGenericAudio?.audioMimeType || 'audio/wav';
+          finalVoiceSource = diskGenericAudio ? 'audio-bank-fallback' : 'synth-audio-fallback';
+          usedFallbackAudio = true;
+        }
+
+        const isQuotaError = Boolean(
+          usedFallbackAudio &&
+            synth.ttsError &&
+            /429|RESOURCE_EXHAUSTED|limite|cota/i.test(synth.ttsError)
+        );
+
+        void recordChildSubmissionForPayment(entitlement.pid, {
+          childName: recipientName,
+          planId,
+        });
+
+        res.json({
+          mode,
+          planId,
+          recipientName,
+          message,
+          theme: recadoTheme,
+          zueiraTheme,
+          audioBase64: finalAudioBase64,
+          audioMimeType: finalAudioMimeType,
+          mimeType: finalAudioMimeType,
+          audioText: spokenText,
+          shareUrl: buildShareUrl(spokenText),
+          useBrowserFallback: false,
+          voiceSource: finalAudioBase64 ? finalVoiceSource : 'none',
+          usedFallbackAudio,
+          isQuotaError,
+          ...(synth.ttsError ? {ttsError: synth.ttsError} : {}),
+        });
+      } catch (error) {
+        if (routeAbortController.signal.aborted || isAbortError(error) || res.writableEnded) {
+          return;
+        }
+        const message = extractReadableError(error);
+        console.error(`${routePath} error:`, message);
+        res.status(500).json({error: message});
+      } finally {
+        cleanupDisconnectListeners();
+      }
+    });
+  };
+
+  registerCustomAudioRoute('/api/santa/recado', 'recado');
+  registerCustomAudioRoute('/api/santa/zueira', 'zueira');
 
   app.post('/api/parent/magic-link', async (req: Request, res: Response) => {
     try {

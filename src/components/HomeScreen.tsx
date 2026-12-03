@@ -1,6 +1,8 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {
   BookOpenCheck,
+  Gift,
+  Laugh,
   Loader2,
   Lock,
   PhoneCall,
@@ -24,6 +26,8 @@ interface HomeScreenProps {
   onStartPreparedCall: () => void;
   isPreparingCall: boolean;
   prepareError: string | null;
+  onOpenRecadoCreator?: () => void;
+  onOpenZueiraCreator?: () => void;
 }
 
 interface MathChallenge {
@@ -55,6 +59,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onStartPreparedCall,
   isPreparingCall,
   prepareError,
+  onOpenRecadoCreator,
+  onOpenZueiraCreator,
 }) => {
   const [challenge, setChallenge] = useState<MathChallenge | null>(null);
   const [mathInput, setMathInput] = useState('');
@@ -306,6 +312,61 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 <span>Personalizar Ligação Mágica (Pais)</span>
               </button>
             </div>
+
+            {/* Novos modos de Áudio Personalizado (extensões isoladas) */}
+            {(onOpenRecadoCreator || onOpenZueiraCreator) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3 pt-1 text-left">
+                {onOpenRecadoCreator && (
+                  <button
+                    type="button"
+                    onClick={onOpenRecadoCreator}
+                    className="group min-h-[86px] rounded-2xl border border-[#D4AF37]/55 bg-gradient-to-br from-[#2A2311] via-[#191B24] to-[#13151C] p-3.5 flex items-start gap-3 hover:border-[#D4AF37] hover:brightness-110 active:scale-[0.99] transition-all cursor-pointer shadow-[0_10px_26px_rgba(0,0,0,0.35)]"
+                  >
+                    <span className="w-10 h-10 rounded-xl bg-[#D4AF37]/15 border border-[#D4AF37]/50 text-[#F5D97E] flex items-center justify-center shrink-0">
+                      <Gift className="w-5 h-5" aria-hidden="true" />
+                    </span>
+                    <span className="min-w-0">
+                      <span className="flex items-center gap-2">
+                        <strong className="text-sm sm:text-[15px] font-bold text-[#F7F4EC] leading-snug">
+                          Criar Mensagem Personalizada (Áudio + Cartão)
+                        </strong>
+                        <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#D4AF37] text-[#0B0C10]">
+                          R$ 9,90
+                        </span>
+                      </span>
+                      <span className="mt-1 block text-xs text-[#C7C2B6] leading-relaxed">
+                        Recado Mágico com cartão temático, player e link para enviar no WhatsApp.
+                      </span>
+                    </span>
+                  </button>
+                )}
+
+                {onOpenZueiraCreator && (
+                  <button
+                    type="button"
+                    onClick={onOpenZueiraCreator}
+                    className="group min-h-[86px] rounded-2xl border border-fuchsia-400/50 bg-gradient-to-br from-[#2B1230] via-[#1B1324] to-[#13151C] p-3.5 flex items-start gap-3 hover:border-fuchsia-300 hover:brightness-110 active:scale-[0.99] transition-all cursor-pointer shadow-[0_10px_26px_rgba(0,0,0,0.35)]"
+                  >
+                    <span className="w-10 h-10 rounded-xl bg-fuchsia-500/15 border border-fuchsia-400/50 text-fuchsia-200 flex items-center justify-center shrink-0">
+                      <Laugh className="w-5 h-5" aria-hidden="true" />
+                    </span>
+                    <span className="min-w-0">
+                      <span className="flex items-center gap-2">
+                        <strong className="text-sm sm:text-[15px] font-bold text-[#F7F4EC] leading-snug">
+                          Noel Zueira / Sarrista
+                        </strong>
+                        <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-fuchsia-400 text-[#0B0C10]">
+                          R$ 9,90
+                        </span>
+                      </span>
+                      <span className="mt-1 block text-xs text-[#C7C2B6] leading-relaxed">
+                        Zoação para Amigo Secreto, trabalho, namoro ou churrasco. Sem filtro, sem ofensa.
+                      </span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Magical Sleigh-Bell Checking Box */}
             {listState === 'checking' && (

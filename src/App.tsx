@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import {AdminScreen} from './components/AdminScreen';
 import {AudioMagicScreen} from './components/AudioMagicScreen';
+import {CustomAudioCreatorScreen} from './components/CustomAudioCreatorScreen';
+import {CustomAudioGiftScreen} from './components/CustomAudioGiftScreen';
 import {DebugPanel} from './components/DebugPanel';
 import {HomeScreen} from './components/HomeScreen';
 import {IncomingCallScreen} from './components/IncomingCallScreen';
@@ -33,6 +35,8 @@ import {
   AppScreen,
   MercadoPagoPlanLinks,
   CallConfig,
+  CustomAudioDraft,
+  CustomAudioMode,
   DebugStatusResponse,
   FarewellType,
   PLANS,
@@ -40,8 +44,13 @@ import {
   PlanId,
   PreparedAudioMagic,
   PreparedCallMedia,
+  PreparedCustomAudio,
   PublicTrustConfig,
+  RECADO_THEME_OPTIONS,
+  RecadoTheme,
   SavedMagicItem,
+  ZUEIRA_THEME_OPTIONS,
+  ZueiraTheme,
 } from './types';
 import {buildFaqSchemaJsonLd, FAQ_ITEMS} from './data/faq';
 import {playSantaAudio, stopCurrentSantaVoice, unlockAudioContext} from './utils/audioEngine';
@@ -62,6 +71,8 @@ const DEFAULT_MERCADOPAGO_LINKS: MercadoPagoPlanLinks = {
   '60s': null,
   familia: null,
   audio: null,
+  recado: null,
+  zueira: null,
 };
 
 const DEFAULT_TRUST_CONFIG: PublicTrustConfig = {
@@ -116,6 +127,8 @@ const LAST_PAYMENT_ID_KEY = 'santa_last_payment_id';
 const ADMIN_TOKEN_SESSION_KEY = 'santa_admin_token';
 const REF_STORAGE_KEY = 'santa_ref_id';
 const SAVED_MAGICS_KEY = 'santa_my_magics';
+const CUSTOM_AUDIO_DRAFT_KEY = 'santa_custom_audio_draft';
+const CUSTOM_AUDIO_ADULT_TERMS_KEY = 'santa_custom_audio_adult_terms';
 
 // Tela de preparação antes da chamada ao vivo: dá tempo de o pai entregar
 // o aparelho para a criança antes de o Papai Noel entrar.
@@ -200,7 +213,7 @@ function decodeMagicConfigFromUrl(): {
   const token = (params.get('token') || '').trim() || null;
 
   if (raw === 'true') {
-    const validPlans: PlanId[] = ['15s', '30s', '60s', 'familia', 'audio'];
+    const validPlans: PlanId[] = ['15s', '30s', '60s', 'familia', 'audio', 'recado', 'zueira'];
     const requestedPlanRaw = (params.get('plano') || '').trim() as PlanId;
     const requestedPlan = validPlans.includes(requestedPlanRaw) ? requestedPlanRaw : null;
 
@@ -265,6 +278,95 @@ function decodeAudioMagicFromUrl(): {
     audioText: typeof parsed.audioText === 'string' ? parsed.audioText : undefined,
     token,
   };
+}
+
+interface DecodedCustomAudioLink {
+  mode: CustomAudioMode;
+  draft: CustomAudioDraft;
+  audioText?: string;
+  token: string | null;
+}
+
+function decodeCustomAudioFromUrl(): DecodedCustomAudioLink | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const recadoRaw = params.get('recado');
+  const zueiraRaw = params.get('zueira');
+  const raw = recadoRaw || zueiraRaw;
+  if (!raw) return null;
+
+  const parsed = decodeBase64UrlJson<{
+    mode?: string;
+    recipientName?: string;
+    message?: string;
+    theme?: string;
+    zueiraTheme?: string;
+    audioText?: string;
+    token?: string;
+  }>(raw);
+  if (!parsed?.recipientName || !parsed?.message) return null;
+
+  const mode: CustomAudioMode = recadoRaw ? 'recado' : 'zueira';
+  const theme = (RECADO_THEME_OPTIONS as ReadonlyArray<{id: RecadoTheme}>).some(
+    (option) => option.id === parsed.theme
+  )
+    ? (parsed.theme as RecadoTheme)
+    : 'classico';
+  const zueiraTheme = (ZUEIRA_THEME_OPTIONS as ReadonlyArray<{id: ZueiraTheme}>).some(
+    (option) => option.id === parsed.zueiraTheme
+  )
+    ? (parsed.zueiraTheme as ZueiraTheme)
+    : 'livre';
+
+  const token = (params.get('token') || parsed.token || '').trim() || null;
+  return {
+    mode,
+    draft: {
+      mode,
+      recipientName: String(parsed.recipientName).trim().slice(0, 60),
+      message: String(parsed.message).trim().slice(0, 260),
+      theme,
+      zueiraTheme,
+    },
+    audioText: typeof parsed.audioText === 'string' ? parsed.audioText : undefined,
+    token,
+  };
+}
+
+function readStoredAdultTermsAcceptance(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return sessionStorage.getItem(CUSTOM_AUDIO_ADULT_TERMS_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function readStoredCustomAudioDraft(mode: CustomAudioMode): CustomAudioDraft | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(CUSTOM_AUDIO_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CustomAudioDraft> | null;
+    if (!parsed || parsed.mode !== mode) return null;
+    return {
+      mode,
+      recipientName: typeof parsed.recipientName === 'string' ? parsed.recipientName.slice(0, 60) : '',
+      message: typeof parsed.message === 'string' ? parsed.message.slice(0, 260) : '',
+      theme: (RECADO_THEME_OPTIONS as ReadonlyArray<{id: RecadoTheme}>).some(
+        (option) => option.id === parsed.theme
+      )
+        ? (parsed.theme as RecadoTheme)
+        : 'classico',
+      zueiraTheme: (ZUEIRA_THEME_OPTIONS as ReadonlyArray<{id: ZueiraTheme}>).some(
+        (option) => option.id === parsed.zueiraTheme
+      )
+        ? (parsed.zueiraTheme as ZueiraTheme)
+        : 'livre',
+    };
+  } catch {
+    return null;
+  }
 }
 
 function getFarewellSummaryText(farewellType: FarewellType): string {
@@ -445,6 +547,28 @@ export default function App() {
     const debugQueryFlag = params?.get('debug') === 'true';
     const debugQueryAdminToken = params?.get('adminToken')?.trim() || '';
 
+    const customAudioFromUrl = decodeCustomAudioFromUrl();
+    if (customAudioFromUrl && !mpApproved) {
+      return {
+        config: {
+          ...DEFAULT_CONFIG,
+          planId: customAudioFromUrl.mode,
+          childName: customAudioFromUrl.draft.recipientName,
+        },
+        isAudioLink: false,
+        isVideoLink: false,
+        isDebugUrl: false,
+        debugQueryFlag: false,
+        debugQueryAdminToken: '',
+        initialAudioText: customAudioFromUrl.audioText,
+        linkToken: customAudioFromUrl.token,
+        referrerId: storedRef || null,
+        pagamentoOk,
+        pagamentoId,
+        customAudio: customAudioFromUrl,
+      };
+    }
+
     const audioFromUrl = decodeAudioMagicFromUrl();
     if (audioFromUrl && !mpApproved) {
       return {
@@ -459,6 +583,7 @@ export default function App() {
         referrerId: storedRef || null,
         pagamentoOk,
         pagamentoId,
+        customAudio: null,
       };
     }
 
@@ -476,6 +601,7 @@ export default function App() {
         referrerId: storedRef || null,
         pagamentoOk,
         pagamentoId,
+        customAudio: null,
       };
     }
 
@@ -513,6 +639,7 @@ export default function App() {
       referrerId: storedRef || null,
       pagamentoOk,
       pagamentoId,
+      customAudio: null,
     };
   });
 
@@ -520,6 +647,7 @@ export default function App() {
   const [hasCustomConfig, setHasCustomConfig] = useState<boolean>(false);
   const [screen, setScreen] = useState<AppScreen>(() => {
     if (isDebugRoute) return 'call';
+    if (initialState.customAudio) return 'custom-audio-gift';
     if (
       !initialState.isAudioLink &&
       !initialState.isVideoLink &&
@@ -537,6 +665,20 @@ export default function App() {
   const [audioMagicMedia, setAudioMagicMedia] = useState<PreparedAudioMagic | null>(null);
   const [isGeneratingAudioMagic, setIsGeneratingAudioMagic] = useState<boolean>(false);
   const [audioMagicError, setAudioMagicError] = useState<string | null>(null);
+  const [customAudioMode, setCustomAudioMode] = useState<CustomAudioMode>(
+    initialState.customAudio?.mode || 'recado'
+  );
+  const [customAudioDraft, setCustomAudioDraft] = useState<CustomAudioDraft | null>(
+    initialState.customAudio?.draft || null
+  );
+  const [customAudioMedia, setCustomAudioMedia] = useState<PreparedCustomAudio | null>(null);
+  const [isGeneratingCustomAudio, setIsGeneratingCustomAudio] = useState<boolean>(false);
+  const [customAudioError, setCustomAudioError] = useState<string | null>(null);
+  const [customAudioToken, setCustomAudioToken] = useState<string | null>(
+    initialState.customAudio?.token || null
+  );
+  const [customAudioResumeToken, setCustomAudioResumeToken] = useState<string | null>(null);
+  const [customAudioInitialNotice, setCustomAudioInitialNotice] = useState<string | null>(null);
   const [frontCameraStream, setFrontCameraStream] = useState<MediaStream | null>(null);
   const [cameraUnavailable, setCameraUnavailable] = useState<boolean>(false);
   const [isInAppWebView] = useState<boolean>(() => {
@@ -556,7 +698,10 @@ export default function App() {
   const [paidPlanId, setPaidPlanId] = useState<PlanId | null>(null);
   const [referrerId] = useState<string | null>(initialState.referrerId);
   const [isConfirmingPayment, setIsConfirmingPayment] = useState<boolean>(
-    initialState.pagamentoOk || initialState.isAudioLink || initialState.isVideoLink
+    initialState.pagamentoOk ||
+      initialState.isAudioLink ||
+      initialState.isVideoLink ||
+      Boolean(initialState.customAudio)
   );
   const [validationStage, setValidationStage] = useState<1 | 2 | 3>(1);
   const [validationTimedOut, setValidationTimedOut] = useState<boolean>(false);
@@ -605,6 +750,7 @@ export default function App() {
   const screenRef = useRef<AppScreen>(screen);
   const prepareRequestIdRef = useRef<number>(0);
   const audioRequestIdRef = useRef<number>(0);
+  const customAudioRequestIdRef = useRef<number>(0);
   const audioMagicPresetTextRef = useRef<string | undefined>(initialState.initialAudioText);
   const entitlementTokenRef = useRef<string | null>(entitlementToken);
   const cameraFacingModeRef = useRef<'user' | 'environment'>('user');
@@ -934,6 +1080,149 @@ export default function App() {
     [appendSavedMagic, parentProfile?.parentId]
   );
 
+  const generateCustomAudioFromServer = useCallback(
+    async (
+      draft: CustomAudioDraft,
+      token: string,
+      options?: {silent?: boolean}
+    ): Promise<PreparedCustomAudio | null> => {
+      if (!token) {
+        setCustomAudioError(
+          'Pagamento confirmado necessário para gerar este áudio personalizado.'
+        );
+        return null;
+      }
+      if (!draft.recipientName.trim() || !draft.message.trim()) {
+        setCustomAudioError('Informe o nome do destinatário e a mensagem.');
+        return null;
+      }
+
+      const requestId = ++customAudioRequestIdRef.current;
+      if (!options?.silent) {
+        setIsGeneratingCustomAudio(true);
+        setCustomAudioError(null);
+        setCustomAudioMedia(null);
+      }
+
+      try {
+        const endpoint = draft.mode === 'recado' ? '/api/santa/recado' : '/api/santa/zueira';
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            recipientName: draft.recipientName,
+            message: draft.message,
+            theme: draft.theme,
+            zueiraTheme: draft.zueiraTheme,
+            token,
+            ...(parentProfile?.parentId ? {ref: parentProfile.parentId} : {}),
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as PreparedCustomAudio & {
+          error?: string;
+          requiresCheckout?: boolean;
+        };
+        if (!res.ok || !data.audioBase64 || !data.shareUrl) {
+          throw new Error(
+            data.error ||
+              (draft.mode === 'recado'
+                ? 'Não foi possível gerar o Recado Mágico agora.'
+                : 'Não foi possível gerar o Noel Zueira agora.')
+          );
+        }
+        if (requestId !== customAudioRequestIdRef.current) {
+          return null;
+        }
+
+        const resolved: PreparedCustomAudio = {
+          ...data,
+          mode: draft.mode,
+          recipientName: draft.recipientName,
+          message: draft.message,
+          theme: draft.theme,
+          zueiraTheme: draft.zueiraTheme,
+        };
+        setCustomAudioMode(draft.mode);
+        setCustomAudioDraft(draft);
+        setCustomAudioToken(token);
+        setCustomAudioMedia(resolved);
+        setCustomAudioError(null);
+
+        appendSavedMagic({
+          id: `${draft.mode}_${Date.now()}`,
+          type: 'audio',
+          childName: draft.recipientName || 'Amigo',
+          planId: draft.mode,
+          shareUrl: appendRefQuery(data.shareUrl, parentProfile?.parentId),
+          token,
+          createdAt: new Date().toISOString(),
+        });
+
+        return resolved;
+      } catch (err) {
+        if (requestId !== customAudioRequestIdRef.current) {
+          return null;
+        }
+        setCustomAudioError(
+          err instanceof Error
+            ? err.message
+            : 'Falha de conexão ao gerar o áudio personalizado.'
+        );
+        return null;
+      } finally {
+        if (requestId === customAudioRequestIdRef.current && !options?.silent) {
+          setIsGeneratingCustomAudio(false);
+        }
+      }
+    },
+    [appendSavedMagic, parentProfile?.parentId]
+  );
+
+  const resetCustomAudioState = useCallback((mode: CustomAudioMode) => {
+    setCustomAudioMode(mode);
+    setCustomAudioDraft(null);
+    setCustomAudioMedia(null);
+    setCustomAudioError(null);
+    setCustomAudioToken(null);
+    setCustomAudioResumeToken(null);
+    setCustomAudioInitialNotice(null);
+    customAudioRequestIdRef.current += 1;
+    setIsGeneratingCustomAudio(false);
+  }, []);
+
+  const handleOpenCustomAudioCreator = useCallback(
+    (mode: CustomAudioMode) => {
+      resetCustomAudioState(mode);
+      setCustomAudioDraft({
+        mode,
+        recipientName: '',
+        message: '',
+        theme: 'classico',
+        zueiraTheme: 'livre',
+      });
+      screenRef.current = 'custom-audio';
+      setScreen('custom-audio');
+    },
+    [resetCustomAudioState]
+  );
+
+  const handleCustomAudioBackHome = useCallback(() => {
+    stopCurrentSantaVoice();
+    customAudioRequestIdRef.current += 1;
+    setIsGeneratingCustomAudio(false);
+    setScreen('home');
+    setCustomAudioResumeToken(null);
+    setCustomAudioInitialNotice(null);
+    setConfig((prev) =>
+      prev.planId === 'recado' || prev.planId === 'zueira'
+        ? {...prev, planId: 'familia', childName: ''}
+        : prev
+    );
+  }, []);
+
   // Bootstrap: load Mercado Pago links + APP_URL, restore parent session, verify payment callback or link token
   useEffect(() => {
     void fetch('/api/pay/config')
@@ -1008,6 +1297,9 @@ export default function App() {
               paymentId: initialState.pagamentoId,
               planId: initialState.config.planId,
               ref: initialState.referrerId || undefined,
+              ...(initialState.config.planId === 'zueira' && readStoredAdultTermsAcceptance()
+                ? {adultTermsAccepted: true}
+                : {}),
             }),
           });
           const data = (await res.json()) as {
@@ -1027,10 +1319,44 @@ export default function App() {
           setEntitlementToken(data.token);
           entitlementTokenRef.current = data.token;
           setPaidPlanId(data.planId);
-          setConfig((prev) => ({...prev, planId: data.planId!}));
-          setShowPostPayRegister(true);
-          screenRef.current = 'parent';
-          setScreen('parent');
+
+          // Retorno de pagamento dos modos de áudio personalizado (Pix/cartão).
+          if (data.planId === 'recado' || data.planId === 'zueira') {
+            const mode = data.planId;
+            const storedDraft = readStoredCustomAudioDraft(mode);
+            const initialDraft: CustomAudioDraft = storedDraft || {
+              mode,
+              recipientName: initialState.config.childName.trim(),
+              message: '',
+              theme: 'classico',
+              zueiraTheme: 'livre',
+            };
+            resetCustomAudioState(mode);
+            setCustomAudioDraft(initialDraft);
+            setCustomAudioError(null);
+            setCustomAudioToken(data.token);
+            setCustomAudioResumeToken(initialDraft.message.trim() ? data.token : null);
+            setCustomAudioInitialNotice(
+              initialDraft.message.trim()
+                ? null
+                : 'Pagamento confirmado! Complete os dados e a mensagem para gerar seu áudio.'
+            );
+            setShowPostPayRegister(false);
+            setConfig((prev) => ({...prev, planId: 'familia', childName: ''}));
+            screenRef.current = 'custom-audio';
+            setScreen('custom-audio');
+            try {
+              sessionStorage.removeItem(CUSTOM_AUDIO_DRAFT_KEY);
+              sessionStorage.removeItem(CUSTOM_AUDIO_ADULT_TERMS_KEY);
+            } catch {
+              // Ignore storage errors
+            }
+          } else {
+            setConfig((prev) => ({...prev, planId: data.planId!}));
+            setShowPostPayRegister(true);
+            screenRef.current = 'parent';
+            setScreen('parent');
+          }
           try {
             window.history.replaceState({}, '', window.location.pathname);
           } catch {
@@ -1046,7 +1372,56 @@ export default function App() {
         return;
       }
 
-      // 2) Magic Link (/?chamada=...) or Audio Link (/?audio=...): MUST have valid HMAC token.
+      // 2) Links de Áudio Personalizado (/?recado=... ou /?zueira=...): token HMAC obrigatório.
+      if (initialState.customAudio) {
+        setIsConfirmingPayment(true);
+        const link = initialState.customAudio;
+        setCustomAudioMode(link.mode);
+        setCustomAudioDraft(link.draft);
+        setCustomAudioMedia(null);
+        setCustomAudioError(null);
+
+        let isValidLink = false;
+        if (link.token) {
+          try {
+            const res = await fetch('/api/pay/validate-token', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({token: link.token, planId: link.mode}),
+            });
+            const data = (await res.json()) as {
+              valid?: boolean;
+              planId?: PlanId;
+              debug?: boolean;
+            };
+            isValidLink = Boolean(res.ok && data.valid && data.planId);
+          } catch {
+            isValidLink = false;
+          }
+        }
+
+        try {
+          if (!isValidLink || !link.token) {
+            setCustomAudioToken(null);
+            setCustomAudioError(
+              'Este link de presente expirou ou não tem pagamento válido. Crie uma nova mensagem para gerar outro áudio.'
+            );
+            screenRef.current = 'custom-audio-gift';
+            setScreen('custom-audio-gift');
+            return;
+          }
+
+          setCustomAudioToken(link.token);
+          screenRef.current = 'custom-audio-gift';
+          setScreen('custom-audio-gift');
+          void generateCustomAudioFromServer(link.draft, link.token);
+        } finally {
+          setIsConfirmingPayment(false);
+        }
+        return;
+      }
+
+      // 3) Magic Link (/?chamada=...) or Audio Link (/?audio=...): MUST have valid HMAC token.
       // Em localhost, se o token estiver ausente/inválido em um link de debug (?chamada=true),
       // destravamos o Modo Teste automaticamente (sem senha/ADMIN_TOKEN) para o fluxo nunca
       // ficar preso em "1/3 Validando pagamento" durante os testes locais.
@@ -2004,6 +2379,8 @@ export default function App() {
             onStartPreparedCall={handleStartDirectFromHome}
             isPreparingCall={isPreparingCall}
             prepareError={prepareError}
+            onOpenRecadoCreator={() => handleOpenCustomAudioCreator('recado')}
+            onOpenZueiraCreator={() => handleOpenCustomAudioCreator('zueira')}
           />
 
           {/* Quick "Minhas magias" & Referral Bar on Home */}
@@ -2401,6 +2778,79 @@ export default function App() {
           onBackHome={() => {
             screenRef.current = 'home';
             setScreen('home');
+          }}
+        />
+      )}
+
+      {screen === 'custom-audio' && (
+        <CustomAudioCreatorScreen
+          mode={customAudioMode}
+          onChangeMode={(nextMode) => {
+            if (nextMode === customAudioMode) return;
+            setCustomAudioMode(nextMode);
+            setCustomAudioDraft((prev) => ({
+              mode: nextMode,
+              recipientName: prev?.recipientName || '',
+              message: prev?.message || '',
+              theme: prev?.theme || 'classico',
+              zueiraTheme: prev?.zueiraTheme || 'livre',
+            }));
+            setCustomAudioResumeToken(null);
+            setCustomAudioToken(null);
+            setCustomAudioInitialNotice(null);
+            setCustomAudioError(null);
+          }}
+          parentId={parentProfile?.parentId}
+          referrerId={referrerId}
+          parentEmail={config.parentEmail}
+          resumeToken={customAudioResumeToken}
+          resumeDraft={customAudioDraft}
+          initialNotice={customAudioInitialNotice}
+          onBack={handleCustomAudioBackHome}
+          onGenerated={(media, token, draft) => {
+            setCustomAudioMode(draft.mode);
+            setCustomAudioDraft(draft);
+            setCustomAudioMedia(media);
+            setCustomAudioToken(token);
+            setCustomAudioError(null);
+            appendSavedMagic({
+              id: `${draft.mode}_${Date.now()}`,
+              type: 'audio',
+              childName: draft.recipientName || 'Amigo',
+              planId: draft.mode,
+              shareUrl: appendRefQuery(media.shareUrl, parentProfile?.parentId),
+              token,
+              createdAt: new Date().toISOString(),
+            });
+            screenRef.current = 'custom-audio-gift';
+            setScreen('custom-audio-gift');
+          }}
+          onOpenMyMagics={() => {
+            screenRef.current = 'my-magics';
+            setScreen('my-magics');
+          }}
+        />
+      )}
+
+      {screen === 'custom-audio-gift' && (
+        <CustomAudioGiftScreen
+          mode={customAudioMedia?.mode || customAudioMode}
+          media={customAudioMedia}
+          draft={customAudioDraft}
+          isLoading={isGeneratingCustomAudio}
+          error={customAudioError}
+          publicAppUrl={publicAppUrl}
+          canRetry={Boolean(customAudioToken && customAudioDraft)}
+          onRetry={() => {
+            if (customAudioDraft && customAudioToken) {
+              void generateCustomAudioFromServer(customAudioDraft, customAudioToken);
+            }
+          }}
+          onBackHome={handleCustomAudioBackHome}
+          onCreateNew={(mode) => handleOpenCustomAudioCreator(mode)}
+          onOpenMyMagics={() => {
+            screenRef.current = 'my-magics';
+            setScreen('my-magics');
           }}
         />
       )}
