@@ -60,6 +60,7 @@ import {ReleaseCountdownScreen} from './components/ReleaseCountdownScreen';
 import {DeliveryActions} from './components/DeliveryActions';
 import {isScheduledRelease} from './utils/scheduling';
 import {playSantaAudio, stopCurrentSantaVoice, unlockAudioContext} from './utils/audioEngine';
+import {Analytics} from '@vercel/analytics/react';
 
 const DEFAULT_CONFIG: CallConfig = {
   planId: 'familia',
@@ -3196,6 +3197,7 @@ export default function App() {
           </div>
         </div>
       )}
+      <Analytics />
     </div>
   );
 }
