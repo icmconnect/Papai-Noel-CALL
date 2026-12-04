@@ -21,6 +21,7 @@
     "@happyalienai/vite-plugin-llm-spider": "^0.3.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vercel/analytics": "^2.0.1",
+    "@vercel/blob": "^2.9.0",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

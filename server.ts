@@ -8,6 +8,7 @@ import {fileURLToPath} from 'url';
 import {GoogleGenAI, Type} from '@google/genai';
 import * as admin from 'firebase-admin';
 import {getFirestore, type Firestore} from 'firebase-admin/firestore';
+import {BlobNotFoundError, head, put} from '@vercel/blob';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2350,6 +2351,83 @@ async function requestElevenLabsSpeech(params: {
   return pcm;
 }
 
+// ---------------------------------------------------------------------------
+// Cache permanente de áudio TTS (economia de créditos ElevenLabs).
+// Ordem: LRU em memória (200 itens) -> Vercel Blob tts-cache/<hash>.wav -> ElevenLabs.
+// Sem BLOB_READ_WRITE_TOKEN: limite de 15 gerações novas por pagamento (pid).
+// ---------------------------------------------------------------------------
+const TTS_CACHE_BLOB_PREFIX = 'tts-cache/';
+const TTS_MEMORY_CACHE_MAX_ENTRIES = 200;
+const TTS_NEW_GENERATIONS_LIMIT_PER_PAYMENT = 15;
+const ttsMemoryCache = new Map<string, {audioBase64: string; audioMimeType: string}>();
+const ttsNewGenerationsByPayment = new Map<string, number>();
+
+function getBlobReadWriteToken(): string {
+  return (process.env.BLOB_READ_WRITE_TOKEN || '').trim();
+}
+
+function buildTtsCacheHash(voiceId: string, modelId: string, text: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([voiceId, modelId, text]), 'utf8')
+    .digest('hex');
+}
+
+function getTtsMemoryCache(hash: string): {audioBase64: string; audioMimeType: string} | null {
+  const hit = ttsMemoryCache.get(hash);
+  if (!hit) return null;
+  // LRU: reinsere no fim para marcar como usado recentemente.
+  ttsMemoryCache.delete(hash);
+  ttsMemoryCache.set(hash, hit);
+  return hit;
+}
+
+function setTtsMemoryCache(hash: string, value: {audioBase64: string; audioMimeType: string}): void {
+  ttsMemoryCache.delete(hash);
+  ttsMemoryCache.set(hash, value);
+  while (ttsMemoryCache.size > TTS_MEMORY_CACHE_MAX_ENTRIES) {
+    const oldest = ttsMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    ttsMemoryCache.delete(oldest);
+  }
+}
+
+async function readTtsCacheFromBlob(
+  hash: string
+): Promise<{audioBase64: string; audioMimeType: string} | null> {
+  const token = getBlobReadWriteToken();
+  if (!token) return null;
+  try {
+    const meta = await head(`${TTS_CACHE_BLOB_PREFIX}${hash}.wav`, {token});
+    const res = await fetch(meta.url);
+    if (!res.ok) return null;
+    const audio = Buffer.from(await res.arrayBuffer());
+    if (audio.length < 44) return null;
+    return {audioBase64: audio.toString('base64'), audioMimeType: 'audio/wav'};
+  } catch (err) {
+    if (!(err instanceof BlobNotFoundError)) {
+      console.warn('[TTS cache] Leitura do Vercel Blob falhou:', extractReadableError(err));
+    }
+    return null;
+  }
+}
+
+/** Nunca lança: falha de gravação no cache não pode derrubar a geração de áudio. */
+async function writeTtsCacheToBlob(hash: string, wavBuffer: Buffer): Promise<void> {
+  const token = getBlobReadWriteToken();
+  if (!token) return;
+  try {
+    await put(`${TTS_CACHE_BLOB_PREFIX}${hash}.wav`, wavBuffer, {
+      access: 'public',
+      contentType: 'audio/wav',
+      addRandomSuffix: false,
+      token,
+    });
+  } catch (err) {
+    console.warn('[TTS cache] Gravação no Vercel Blob falhou:', extractReadableError(err));
+  }
+}
+
 /**
  * TTS principal do Papai Noel via ElevenLabs (voz oficial ELEVENLABS_VOICE_ID).
  * Ordem: modelo principal (ELEVENLABS_MODEL, padrão eleven_v4) -> fallback (eleven_flash_v2_5).
@@ -2362,7 +2440,8 @@ async function synthesizeSantaVoice(
   requestedModel?: string,
   externalSignal?: AbortSignal,
   _keyOffset = 0,
-  maxChars = 180
+  maxChars = 180,
+  billingPid?: string
 ): Promise<{
   audioBase64: string | null;
   audioMimeType: string | null;
@@ -2392,6 +2471,33 @@ async function synthesizeSantaVoice(
 
   if (externalSignal?.aborted) {
     return failure(primaryModel, abortedMsg);
+  }
+
+  const billingKey = (billingPid || '').trim();
+  const primaryHash = buildTtsCacheHash(voiceId, primaryModel, spokenText);
+  const cachedAudio = getTtsMemoryCache(primaryHash) || (await readTtsCacheFromBlob(primaryHash));
+  if (cachedAudio) {
+    setTtsMemoryCache(primaryHash, cachedAudio);
+    return {
+      audioBase64: cachedAudio.audioBase64,
+      audioMimeType: cachedAudio.audioMimeType,
+      useBrowserFallback: false,
+      voiceUsed: voiceId,
+      modelUsed: primaryModel,
+      voiceSource: 'elevenlabs',
+    };
+  }
+
+  // Sem Vercel Blob, o cache é só em memória (por instância): limita gerações novas por pagamento.
+  if (
+    !getBlobReadWriteToken() &&
+    billingKey &&
+    (ttsNewGenerationsByPayment.get(billingKey) || 0) >= TTS_NEW_GENERATIONS_LIMIT_PER_PAYMENT
+  ) {
+    return failure(
+      primaryModel,
+      `Limite de ${TTS_NEW_GENERATIONS_LIMIT_PER_PAYMENT} gerações novas de áudio atingido para este pagamento.`
+    );
   }
 
   const apiKey = getElevenLabsApiKey();
@@ -2446,8 +2552,18 @@ async function synthesizeSantaVoice(
         console.info(
           `[ElevenLabs TTS] OK modelo=${modelId} (${normalized.length} bytes WAV normalizado 0.89).`
         );
+        const generatedBase64 = normalized.toString('base64');
+        // Chave = requisição (voz + modelo principal + texto), a mesma usada na busca do cache.
+        setTtsMemoryCache(primaryHash, {audioBase64: generatedBase64, audioMimeType: 'audio/wav'});
+        await writeTtsCacheToBlob(primaryHash, normalized);
+        if (billingKey && !getBlobReadWriteToken()) {
+          ttsNewGenerationsByPayment.set(
+            billingKey,
+            (ttsNewGenerationsByPayment.get(billingKey) || 0) + 1
+          );
+        }
         return {
-          audioBase64: normalized.toString('base64'),
+          audioBase64: generatedBase64,
           audioMimeType: 'audio/wav',
           useBrowserFallback: false,
           voiceUsed: voiceId,
@@ -3543,6 +3659,79 @@ function decodeMagicLinkCode(code: string): MagicLinkPayload | null {
   }
 }
 
+
+const MAGIC_LINKS_BLOB_PREFIX = 'magic-links/';
+const MAGIC_SHORT_HEX_PATTERN = /^[0-9a-f]{8}$/;
+
+/** Grava a magia em magic-links/<8 hex>.json (Vercel Blob) e devolve o shortId, ou null em falha. */
+async function saveMagicLinkToBlob(payload: MagicLinkPayload): Promise<string | null> {
+  const token = getBlobReadWriteToken();
+  if (!token) return null;
+  // Até 3 tentativas: em caso de colisão do ID aleatório (addRandomSuffix=false), gera outro.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const shortId = crypto.randomBytes(4).toString('hex');
+    try {
+      await put(
+        `${MAGIC_LINKS_BLOB_PREFIX}${shortId}.json`,
+        JSON.stringify({...payload, createdAt: new Date().toISOString()}),
+        {
+          access: 'public',
+          contentType: 'application/json',
+          addRandomSuffix: false,
+          token,
+        }
+      );
+      return shortId;
+    } catch (err) {
+      console.warn('[magic-links] Gravação no Vercel Blob falhou:', extractReadableError(err));
+    }
+  }
+  return null;
+}
+
+/** Lê magic-links/<8 hex>.json do Vercel Blob e valida o token embutido. */
+async function findMagicLinkInBlob(shortId: string): Promise<MagicLinkPayload | null> {
+  const token = getBlobReadWriteToken();
+  if (!token || !MAGIC_SHORT_HEX_PATTERN.test(shortId)) return null;
+  try {
+    const meta = await head(`${MAGIC_LINKS_BLOB_PREFIX}${shortId}.json`, {token});
+    const res = await fetch(meta.url);
+    if (!res.ok) return null;
+    const parsed = (await res.json()) as Partial<MagicLinkPayload>;
+    if (parsed.mode !== 'recado' && parsed.mode !== 'zueira') return null;
+    if (typeof parsed.recipientName !== 'string' || !parsed.recipientName.trim()) return null;
+    if (
+      typeof parsed.message !== 'string' ||
+      !parsed.message.trim() ||
+      parsed.message.length > CUSTOM_AUDIO_MAX_CHARS
+    ) {
+      return null;
+    }
+    if (typeof parsed.audioText !== 'string') return null;
+    if (typeof parsed.token !== 'string' || !parsed.token) return null;
+    // Token válido, não expirado e do mesmo plano (recado/zueira) do link.
+    if (!verifyEntitlementToken(parsed.token, parsed.mode)) return null;
+    return {
+      mode: parsed.mode,
+      recipientName: parsed.recipientName,
+      message: parsed.message,
+      audioText: parsed.audioText,
+      theme: resolveRecadoTheme(parsed.theme),
+      zueiraTheme: resolveZueiraTheme(parsed.zueiraTheme),
+      token: parsed.token,
+      releaseAt:
+        typeof parsed.releaseAt === 'number' && Number.isFinite(parsed.releaseAt)
+          ? parsed.releaseAt
+          : null,
+      ...(sanitizeRefId(parsed.ref) ? {ref: sanitizeRefId(parsed.ref)} : {}),
+    };
+  } catch (err) {
+    if (!(err instanceof BlobNotFoundError)) {
+      console.warn('[magic-links] Leitura do Vercel Blob falhou:', extractReadableError(err));
+    }
+    return null;
+  }
+}
 
 /** Fallback somente leitura para links antigos /p/<shortId> gravados no Firestore. */
 async function findLegacyMagicShortLink(
@@ -7343,7 +7532,7 @@ REGRAS OBRIGATÓRIAS:
 
         // Link stateless /p/<code>: a magia comprimida e assinada vai no próprio código (sem gravação).
         const buildShareUrl = async (finalText: string): Promise<string> => {
-          const code = encodeMagicLinkCode({
+          const linkPayload: MagicLinkPayload = {
             mode,
             recipientName,
             message,
@@ -7353,7 +7542,14 @@ REGRAS OBRIGATÓRIAS:
             token: token || '',
             releaseAt: entitlement.releaseAt ?? null,
             ...(refId ? {ref: refId} : {}),
-          });
+          };
+          // Link curto real (/p/<8 hex>) quando o Vercel Blob está configurado.
+          if (getBlobReadWriteToken()) {
+            const shortId = await saveMagicLinkToBlob(linkPayload);
+            if (shortId) return `${baseUrl}/p/${shortId}`;
+          }
+          // Fallback: link longo stateless (comprimido + assinado), sem gravação.
+          const code = encodeMagicLinkCode(linkPayload);
           return `${baseUrl}/p/${code}`;
         };
 
@@ -7395,7 +7591,8 @@ REGRAS OBRIGATÓRIAS:
           undefined,
           routeAbortController.signal,
           0,
-          CUSTOM_AUDIO_SPOKEN_MAX_CHARS
+          CUSTOM_AUDIO_SPOKEN_MAX_CHARS,
+          entitlement.pid
         );
 
         if (routeAbortController.signal.aborted || res.writableEnded) {
@@ -7484,6 +7681,10 @@ REGRAS OBRIGATÓRIAS:
 
       let record: MagicLinkPayload | null = decodeMagicLinkCode(code);
       let canonicalCode = code;
+      if (!record && MAGIC_SHORT_HEX_PATTERN.test(code)) {
+        // Link curto real (Vercel Blob): /p/<8 hex> -> magic-links/<8 hex>.json
+        record = await findMagicLinkInBlob(code);
+      }
       if (!record && MAGIC_LEGACY_SHORT_ID_PATTERN.test(code)) {
         // Fallback somente para links antigos já gravados no Firestore.
         const legacy = await findLegacyMagicShortLink(code);
