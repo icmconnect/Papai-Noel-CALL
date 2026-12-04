@@ -409,6 +409,7 @@ export default function App() {
             window.location.assign('/');
           }}
         />
+        <Analytics />
       </div>
     );
   }
@@ -422,6 +423,7 @@ export default function App() {
         <SnowfallBackground />
         <OfflineIndicator />
         {normalizedPathname === '/cartoes' ? <ChristmasCardsScreen /> : <SecretSantaScreen />}
+        <Analytics />
       </div>
     );
   }
@@ -517,6 +519,7 @@ export default function App() {
             </div>
           )}
         </div>
+        <Analytics />
       </div>
     );
   }

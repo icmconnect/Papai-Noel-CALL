@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import express, {type Request, type Response} from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -3436,19 +3437,21 @@ function resolveZueiraTheme(raw: unknown): ZueiraTheme {
 }
 
 // ---------------------------------------------------------------------------
-// Link curto de Recado Mágico / Noel Zueira: /p/<shortId> (8 caracteres).
-// Persistido em Firestore (magic_links/{shortId}) com espelho em memória.
+// Link stateless de Recado Mágico / Noel Zueira: /p/<code>.
+// O <code> é o próprio payload (JSON + assinatura HMAC) comprimido com
+// zlib.deflateRaw e codificado em base64url. Não há gravação em Firestore nem
+// em memória: o link é resolvido em qualquer instância enquanto o token
+// embutido for válido. Links antigos /p/<shortId> (8 caracteres) são lidos
+// apenas do Firestore, como fallback.
 // ---------------------------------------------------------------------------
 const MAGIC_LINKS_COLLECTION = 'magic_links';
-const MAGIC_SHORT_ID_LENGTH = 8;
-const MAGIC_SHORT_ID_ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const MAGIC_SHORT_ID_PATTERN = /^[A-Za-z0-9]{8}$/;
-const MAGIC_SHORT_LINKS_MEMORY_MAX = 5000;
+const MAGIC_LEGACY_SHORT_ID_PATTERN = /^[A-Za-z0-9]{8}$/;
+const MAGIC_CODE_PATTERN = /^[A-Za-z0-9_-]+$/;
+const MAGIC_CODE_MAX_LENGTH = 4000;
+const MAGIC_CODE_MAX_INFLATED_BYTES = 16 * 1024;
 
-interface MagicShortLinkRecord {
-  shortId: string;
+interface MagicLinkPayload {
   mode: CustomAudioMode;
-  planId: PlanId;
   recipientName: string;
   message: string;
   audioText: string;
@@ -3457,86 +3460,122 @@ interface MagicShortLinkRecord {
   token: string;
   releaseAt: number | null;
   ref?: string;
+}
+
+/** Registro legado (/p/<shortId>), somente leitura. */
+interface LegacyMagicShortLinkRecord extends MagicLinkPayload {
+  shortId: string;
+  planId: PlanId;
   createdAt: string;
   expiresAt: number;
 }
 
-const magicShortLinksMemory = new Map<string, MagicShortLinkRecord>();
-
-function generateMagicShortId(): string {
-  const bytes = crypto.randomBytes(MAGIC_SHORT_ID_LENGTH);
-  let out = '';
-  for (let i = 0; i < MAGIC_SHORT_ID_LENGTH; i++) {
-    out += MAGIC_SHORT_ID_ALPHABET[bytes[i] % MAGIC_SHORT_ID_ALPHABET.length];
-  }
-  return out;
+function magicLinkSignatureInput(payload: MagicLinkPayload): string {
+  return JSON.stringify([
+    payload.mode,
+    payload.recipientName,
+    payload.message,
+    payload.audioText,
+    payload.theme,
+    payload.zueiraTheme,
+    payload.token,
+    payload.releaseAt,
+    payload.ref ?? null,
+  ]);
 }
 
-function rememberMagicShortLink(record: MagicShortLinkRecord): void {
-  if (magicShortLinksMemory.size >= MAGIC_SHORT_LINKS_MEMORY_MAX) {
-    const oldestKey = magicShortLinksMemory.keys().next().value;
-    if (oldestKey !== undefined) magicShortLinksMemory.delete(oldestKey);
-  }
-  magicShortLinksMemory.set(record.shortId, record);
+function signMagicLinkPayload(payload: MagicLinkPayload): string {
+  return crypto
+    .createHmac('sha256', getHmacSecret())
+    .update(magicLinkSignatureInput(payload))
+    .digest('base64url');
 }
 
-async function saveMagicShortLink(
-  data: Omit<MagicShortLinkRecord, 'shortId' | 'createdAt' | 'expiresAt'>
-): Promise<MagicShortLinkRecord> {
-  const db = getFirestoreDb();
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const shortId = generateMagicShortId();
-    if (magicShortLinksMemory.has(shortId)) continue;
-    const record: MagicShortLinkRecord = {
-      ...data,
-      shortId,
-      createdAt: new Date().toISOString(),
-      expiresAt: CUSTOM_AUDIO_LINK_VALID_UNTIL_MS,
+function encodeMagicLinkCode(payload: MagicLinkPayload): string {
+  const signed = {...payload, sig: signMagicLinkPayload(payload)};
+  return zlib
+    .deflateRawSync(Buffer.from(JSON.stringify(signed), 'utf8'), {level: 9})
+    .toString('base64url');
+}
+
+function decodeMagicLinkCode(code: string): MagicLinkPayload | null {
+  if (!code || code.length > MAGIC_CODE_MAX_LENGTH || !MAGIC_CODE_PATTERN.test(code)) {
+    return null;
+  }
+  try {
+    const json = zlib
+      .inflateRawSync(Buffer.from(code, 'base64url'), {
+        maxOutputLength: MAGIC_CODE_MAX_INFLATED_BYTES,
+      })
+      .toString('utf8');
+    const parsed = JSON.parse(json) as Partial<MagicLinkPayload> & {sig?: unknown};
+    if (parsed.mode !== 'recado' && parsed.mode !== 'zueira') return null;
+    if (typeof parsed.recipientName !== 'string' || !parsed.recipientName.trim()) return null;
+    if (
+      typeof parsed.message !== 'string' ||
+      !parsed.message.trim() ||
+      parsed.message.length > CUSTOM_AUDIO_MAX_CHARS
+    ) {
+      return null;
+    }
+    if (typeof parsed.audioText !== 'string') return null;
+    if (typeof parsed.token !== 'string' || !parsed.token) return null;
+    if (typeof parsed.sig !== 'string') return null;
+
+    const payload: MagicLinkPayload = {
+      mode: parsed.mode,
+      recipientName: parsed.recipientName,
+      message: parsed.message,
+      audioText: parsed.audioText,
+      theme: resolveRecadoTheme(parsed.theme),
+      zueiraTheme: resolveZueiraTheme(parsed.zueiraTheme),
+      token: parsed.token,
+      releaseAt:
+        typeof parsed.releaseAt === 'number' && Number.isFinite(parsed.releaseAt)
+          ? parsed.releaseAt
+          : null,
+      ...(sanitizeRefId(parsed.ref) ? {ref: sanitizeRefId(parsed.ref)} : {}),
     };
-    if (db) {
-      try {
-        // create() falha com ALREADY_EXISTS (gRPC 6) em colisão: tenta outro ID.
-        await db.collection(MAGIC_LINKS_COLLECTION).doc(shortId).create(record);
-      } catch (err) {
-        if ((err as {code?: number}).code === 6) continue;
-        console.warn('magic_links Firestore write failed; using memory cache:', extractReadableError(err));
-      }
-    }
-    rememberMagicShortLink(record);
+    if (!timingSafeStringEqual(parsed.sig, signMagicLinkPayload(payload))) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+
+/** Fallback somente leitura para links antigos /p/<shortId> gravados no Firestore. */
+async function findLegacyMagicShortLink(
+  shortId: string
+): Promise<LegacyMagicShortLinkRecord | null> {
+  if (!MAGIC_LEGACY_SHORT_ID_PATTERN.test(shortId)) return null;
+  const db = getFirestoreDb();
+  if (!db) return null;
+  try {
+    const snap = await db.collection(MAGIC_LINKS_COLLECTION).doc(shortId).get();
+    if (!snap.exists) return null;
+    const record = snap.data() as LegacyMagicShortLinkRecord | undefined;
+    if (!record || record.expiresAt <= Date.now()) return null;
     return record;
+  } catch (err) {
+    console.warn('magic_links Firestore read failed:', extractReadableError(err));
+    return null;
   }
-  throw new Error('Não foi possível gerar o link curto agora. Tente novamente.');
 }
 
-async function findMagicShortLink(shortId: string): Promise<MagicShortLinkRecord | null> {
-  if (!MAGIC_SHORT_ID_PATTERN.test(shortId)) return null;
-  let record = magicShortLinksMemory.get(shortId) || null;
-  if (!record) {
-    const db = getFirestoreDb();
-    if (db) {
-      try {
-        const snap = await db.collection(MAGIC_LINKS_COLLECTION).doc(shortId).get();
-        if (snap.exists) {
-          record = snap.data() as MagicShortLinkRecord;
-          rememberMagicShortLink(record);
-        }
-      } catch (err) {
-        console.warn('magic_links Firestore read failed:', extractReadableError(err));
-      }
-    }
-  }
-  if (!record || record.expiresAt <= Date.now()) return null;
-  return record;
-}
-
-/** URL de retrocompatibilidade (?recado=... / ?zueira=...) sem textos duplicados. */
-function buildLegacyCustomAudioUrl(baseUrl: string, record: MagicShortLinkRecord, ref?: string): string {
+/** URL de retomada da tela do presente: ?recado=... / ?zueira=... com token válido. */
+function buildCustomAudioRedirectUrl(
+  baseUrl: string,
+  record: MagicLinkPayload,
+  ref?: string
+): string {
   const payload = Buffer.from(
     JSON.stringify({
       mode: record.mode,
       planId: record.mode,
       recipientName: record.recipientName,
       message: record.message,
+      audioText: record.audioText,
       ...(record.mode === 'recado' ? {theme: record.theme} : {zueiraTheme: record.zueiraTheme}),
     }),
     'utf8'
@@ -7302,11 +7341,10 @@ REGRAS OBRIGATÓRIAS:
         const planId: PlanId = mode;
         const baseUrl = resolveOfficialDomainUrl(req);
 
-        // Link curto /p/<shortId>: salva a magia (Firestore + memória) e devolve a URL limpa.
+        // Link stateless /p/<code>: a magia comprimida e assinada vai no próprio código (sem gravação).
         const buildShareUrl = async (finalText: string): Promise<string> => {
-          const saved = await saveMagicShortLink({
+          const code = encodeMagicLinkCode({
             mode,
-            planId,
             recipientName,
             message,
             audioText: finalText,
@@ -7316,7 +7354,7 @@ REGRAS OBRIGATÓRIAS:
             releaseAt: entitlement.releaseAt ?? null,
             ...(refId ? {ref: refId} : {}),
           });
-          return `${baseUrl}/p/${saved.shortId}`;
+          return `${baseUrl}/p/${code}`;
         };
 
         const cacheKey = `custom:${mode}|${recipientName.toLowerCase()}|${recadoTheme}|${zueiraTheme}|${message}`;
@@ -7435,13 +7473,35 @@ REGRAS OBRIGATÓRIAS:
   registerCustomAudioRoute('/api/santa/recado', 'recado');
   registerCustomAudioRoute('/api/santa/zueira', 'zueira');
 
-  // Link curto com Open Graph dinâmico (WhatsApp/Facebook/X leem as meta tags sem JS).
-  // Quem abre no navegador é redirecionado para a tela do presente (?recado= / ?zueira=).
-  app.get('/p/:shortId', async (req: Request, res: Response) => {
+  // Link stateless com Open Graph dinâmico (WhatsApp/Facebook/X leem as meta tags sem JS).
+  // O <code> carrega a magia comprimida + assinada: nenhuma consulta a memória ou Firestore
+  // é necessária. Quem abre no navegador é redirecionado para ?recado= / ?zueira=.
+  app.get('/p/:code', async (req: Request, res: Response) => {
     try {
-      const shortId = String(req.params.shortId || '');
+      const code = String(req.params.code || '');
       const baseUrl = resolveOfficialDomainUrl(req);
-      const record = await findMagicShortLink(shortId);
+      const refFromQuery = sanitizeRefId(req.query.ref);
+
+      let record: MagicLinkPayload | null = decodeMagicLinkCode(code);
+      let canonicalCode = code;
+      if (!record && MAGIC_LEGACY_SHORT_ID_PATTERN.test(code)) {
+        // Fallback somente para links antigos já gravados no Firestore.
+        const legacy = await findLegacyMagicShortLink(code);
+        if (legacy && legacy.token) {
+          record = {
+            mode: legacy.mode,
+            recipientName: legacy.recipientName,
+            message: legacy.message,
+            audioText: legacy.audioText,
+            theme: legacy.theme,
+            zueiraTheme: legacy.zueiraTheme,
+            token: legacy.token,
+            releaseAt: legacy.releaseAt ?? null,
+            ...(legacy.ref ? {ref: legacy.ref} : {}),
+          };
+        }
+      }
+
       if (!record) {
         res
           .status(404)
@@ -7458,8 +7518,7 @@ REGRAS OBRIGATÓRIAS:
         return;
       }
 
-      const refFromQuery = sanitizeRefId(req.query.ref);
-      const targetUrl = buildLegacyCustomAudioUrl(
+      const targetUrl = buildCustomAudioRedirectUrl(
         baseUrl,
         record,
         refFromQuery || sanitizeRefId(record.ref)
@@ -7468,9 +7527,8 @@ REGRAS OBRIGATÓRIAS:
       const title = isRecado
         ? `Recado Mágico do Papai Noel para ${record.recipientName}`
         : `Noel Zueira mandou um recado para ${record.recipientName}`;
-      const description = record.message.length > 160
-        ? `${record.message.slice(0, 157).trimEnd()}...`
-        : record.message;
+      const description =
+        record.message.length > 160 ? `${record.message.slice(0, 157).trimEnd()}...` : record.message;
 
       res
         .status(200)
@@ -7481,12 +7539,12 @@ REGRAS OBRIGATÓRIAS:
             title,
             description,
             imageUrl: `${baseUrl}/santa-avatar.png`,
-            canonicalUrl: `${baseUrl}/p/${record.shortId}`,
+            canonicalUrl: `${baseUrl}/p/${canonicalCode}`,
             targetUrl,
           })
         );
     } catch (error) {
-      console.error('/p/:shortId error:', extractReadableError(error));
+      console.error('/p/:code error:', extractReadableError(error));
       res.status(500).type('text/plain; charset=utf-8').send('Erro ao abrir o link.');
     }
   });
