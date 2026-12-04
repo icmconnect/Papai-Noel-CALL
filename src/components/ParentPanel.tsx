@@ -27,6 +27,9 @@ import {
   SavedMagicItem,
 } from '../types';
 import {playSantaAudio, stopSantaAudioWithFade, unlockAudioContext} from '../utils/audioEngine';
+import {DateTimeSelector} from './DateTimeSelector';
+import {DeliveryActions} from './DeliveryActions';
+import {readReferralId, resolveRefForCheckout} from '../utils/referral';
 
 interface ParentPanelProps {
   config: CallConfig;
@@ -184,6 +187,8 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
   const [pixParentName, setPixParentName] = useState<string>('');
   const [pixParentEmail, setPixParentEmail] = useState<string>(config.parentEmail || '');
   const [pixData, setPixData] = useState<PixCreateResponse | null>(null);
+  // Agendamento de entrega escolhido no checkout (null = liberação imediata).
+  const [checkoutReleaseAt, setCheckoutReleaseAt] = useState<number | null>(null);
   const [isCreatingPix, setIsCreatingPix] = useState<boolean>(false);
   const [pixError, setPixError] = useState<string | null>(null);
   const [copiedPixCode, setCopiedPixCode] = useState<boolean>(false);
@@ -444,7 +449,8 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
           planId: checkoutModalPlanId,
           parentName: cleanName,
           parentEmail: cleanEmail,
-          ...(referrerId ? {ref: referrerId} : {}),
+          ...(resolveRefForCheckout(referrerId) ? {ref: resolveRefForCheckout(referrerId)} : {}),
+          ...(checkoutReleaseAt ? {releaseAt: checkoutReleaseAt} : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as PixCreateResponse & {error?: string};
@@ -495,7 +501,8 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
           planId: checkoutModalPlanId,
           ...(pixParentName.trim() ? {parentName: pixParentName.trim()} : {}),
           ...(pixParentEmail.trim() ? {parentEmail: pixParentEmail.trim().toLowerCase()} : {}),
-          ...(referrerId ? {ref: referrerId} : {}),
+          ...(resolveRefForCheckout(referrerId) ? {ref: resolveRefForCheckout(referrerId)} : {}),
+          ...(checkoutReleaseAt ? {releaseAt: checkoutReleaseAt} : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {url?: string; error?: string};
@@ -1431,6 +1438,12 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
 
             {!pixData ? (
               <form onSubmit={handleGeneratePixQrCode} className="space-y-4">
+                <DateTimeSelector
+                  value={checkoutReleaseAt}
+                  onChange={(ms) => setCheckoutReleaseAt(ms)}
+                  label="Quando o presente deve chegar?"
+                  hint="Opcional: agende a entrega para a véspera ou para a manhã de Natal. Sem escolher, o link libera logo após o pagamento."
+                />
                 <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4 space-y-3">
                   <p className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
                     Opção 1 · PIX na hora (QR Code nesta tela)

@@ -341,6 +341,25 @@ export interface PayStatusResponse {
   token?: string;
   magicLink?: string;
   ref?: string;
+  /** ISO timestamp or epoch ms string when the magic link becomes valid. */
+  releaseAt?: string | null;
+  /** Human-friendly label of the scheduled moment, e.g. "24/12/2026 às 20:00". */
+  releaseAtLabel?: string | null;
+}
+
+export interface ScheduledDeliveryInfo {
+  /** Epoch milliseconds when the link becomes accessible. */
+  releaseAtMs: number;
+  /** Local datetime string compatible with <input type="datetime-local">. */
+  releaseAtLocal: string;
+  /** Formatted label for display. */
+  releaseAtLabel: string;
+  /** True if the current time is before releaseAtMs minus min lead. */
+  isScheduled: boolean;
+  /** URL to the magic link (may be empty until resolved). */
+  magicLink?: string | null;
+  /** Token for API calls. */
+  token?: string | null;
 }
 
 export interface BuyerSummary {

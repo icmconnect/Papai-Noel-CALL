@@ -141,6 +141,8 @@ interface EntitlementPayload {
   adultTermsAccepted?: boolean;
   adultTermsAcceptedAt?: string;
   adultTermsAcceptedIp?: string;
+  /** Momento agendado da entrega em epoch ms (UTC). Se definido, o link só fica válido a partir deste momento. */
+  releaseAt?: number | null;
 }
 
 interface PaidPaymentRecord {
@@ -154,6 +156,8 @@ interface PaidPaymentRecord {
   verifiedAt: string;
   source: 'webhook' | 'api' | 'both';
   token: string;
+  /** Momento agendado da entrega em epoch ms (UTC). Se definido, o link só fica válido a partir deste momento. */
+  releaseAt?: number | null;
 }
 
 interface SavedMagicRecord {
@@ -191,6 +195,8 @@ const paidPayments = new Map<string, PaidPaymentRecord>();
 const parentsMap = new Map<string, ParentAccount>();
 const parentEmailIndex = new Map<string, string>();
 const creditedPaymentsByRef = new Map<string, Set<string>>();
+// PIDs (pagamentos) liberados antecipadamente pelo responsável autenticado.
+const earlyReleasedPaymentIds = new Set<string>();
 const pendingDigestEntries: DigestEntry[] = [];
 let digestTimerStarted = false;
 
@@ -233,6 +239,8 @@ const pendingPixPayments = new Map<
     adultTermsAccepted?: boolean;
     adultTermsAcceptedAt?: string;
     adultTermsAcceptedIp?: string;
+    /** Momento agendado da entrega em epoch ms (UTC). Se definido, o link só fica válido a partir deste momento. */
+    releaseAt?: number | null;
   }
 >();
 
@@ -258,6 +266,8 @@ interface BuyerRecord {
     cpfCnpj?: string;
   };
   ref?: string;
+  /** Momento agendado da entrega em epoch ms (UTC). Null/ausente = liberação imediata. */
+  releaseAt?: number | null;
   adultTermsAccepted?: boolean;
   adultTermsAcceptedAt?: string;
   adultTermsAcceptedIp?: string;
@@ -513,6 +523,7 @@ async function persistBuyerRecord(params: {
   ref?: string;
   token: string;
   expiresAtMs: number;
+  releaseAt?: number | null;
   paidAt?: string;
   adultTermsAccepted?: boolean;
   adultTermsAcceptedAt?: string;
@@ -548,6 +559,9 @@ async function persistBuyerRecord(params: {
     };
     const mergedDoc: BuyerRecord = {
       ...existing,
+      ...(existing.releaseAt == null && typeof params.releaseAt === 'number'
+        ? {releaseAt: params.releaseAt}
+        : {}),
       buyer: enrichedBuyer,
       billingType: existing.billingType || params.billingType,
       customerId: existing.customerId || params.customerId,
@@ -584,6 +598,9 @@ async function persistBuyerRecord(params: {
       ...(params.buyer.cpfCnpj ? {cpfCnpj: params.buyer.cpfCnpj} : {}),
     },
     ...(params.ref ? {ref: params.ref} : {}),
+    ...(typeof (params.releaseAt ?? existing?.releaseAt) === 'number'
+      ? {releaseAt: (params.releaseAt ?? existing?.releaseAt) as number}
+      : {}),
     ...(existing?.adultTermsAccepted
       ? {
           adultTermsAccepted: true,
@@ -779,6 +796,12 @@ function verifyEntitlementToken(
         : typeof parsed.expiresAt === 'number'
           ? parsed.expiresAt
           : 0;
+    const resolvedReleaseAt =
+      typeof parsed.releaseAt === 'number'
+        ? parsed.releaseAt
+        : typeof parsed.releaseAt === 'string' && /^\d+$/.test(parsed.releaseAt)
+          ? Number(parsed.releaseAt)
+          : null;
 
     if (
       !parsed ||
@@ -800,6 +823,7 @@ function verifyEntitlementToken(
       ...(parsed as EntitlementPayload),
       plan: resolvedPlan,
       exp: resolvedExp,
+      releaseAt: resolvedReleaseAt,
     };
   } catch {
     return null;
@@ -925,11 +949,69 @@ function sanitizeRefId(raw?: unknown): string | undefined {
   return /^pai_[a-zA-Z0-9_-]{6,32}$/.test(trimmed) ? trimmed : undefined;
 }
 
-function recordReferralConversion(refParentId: string | undefined, paymentId: string): void {
-  if (!refParentId || !paymentId) return;
+/**
+ * Normaliza o valor de agendamento enviado pelo cliente para epoch ms (UTC).
+ * Aceita epoch ms (number), string numérica ou ISO datetime parseável.
+ */
+export function parseReleaseAt(raw?: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Valida se o agendamento está dentro da janela de entrega (até 06/01/2027 23:59:59 BRT)
+ * e respeita o mínimo de 1 minuto de antecedência.
+ */
+export function isReleaseAtWindowValid(ms: number | null): boolean {
+  if (ms === null || !Number.isFinite(ms)) return false;
+  if (ms <= Date.now() + 60_000) return false;
+  if (ms > Date.parse('2027-01-07T02:59:59.000Z')) return false;
+  return true;
+}
+
+/**
+ * Credita 1 indicação paga para o `ref` (idempotente por paymentId: o mesmo pagamento
+ * nunca conta duas vezes, mesmo que webhook, polling e confirm disparem juntos).
+ * Retorna true apenas quando a conversão é nova.
+ */
+function recordReferralConversion(refParentId: string | undefined, paymentId: string): boolean {
+  if (!refParentId || !paymentId) return false;
+  if (!/^pai_[a-zA-Z0-9_-]{6,32}$/.test(refParentId)) return false;
   const set = creditedPaymentsByRef.get(refParentId) || new Set<string>();
+  if (set.has(paymentId)) return false;
   set.add(paymentId);
   creditedPaymentsByRef.set(refParentId, set);
+  return true;
+}
+
+/**
+ * Reidrata o contador de indicações a partir dos compradores persistidos
+ * (Firestore/fallback), para que o crédito sobreviva a reinícios do servidor.
+ */
+async function hydrateReferralConversions(): Promise<number> {
+  let restored = 0;
+  const db = getFirestoreDb();
+  const rows: BuyerRecord[] = [];
+  if (db) {
+    try {
+      const snap = await db.collection(MERCADOPAGO_BUYERS_COLLECTION).get();
+      snap.forEach((doc) => rows.push(doc.data() as BuyerRecord));
+    } catch (err) {
+      console.warn('Falha ao reidratar indicações:', extractReadableError(err));
+    }
+  }
+  for (const row of Array.from(buyersFallbackMap.values())) rows.push(row);
+  for (const row of rows) {
+    if (!row?.ref || !row.paymentId || !isGatewayPaidStatus(row.status)) continue;
+    if (recordReferralConversion(row.ref, row.paymentId)) restored += 1;
+  }
+  return restored;
 }
 
 function buildParentStats(account: ParentAccount) {
@@ -3272,13 +3354,27 @@ function resolveAdultTermsAcceptance(
 function buildCheckoutExternalReference(
   planId: PlanId,
   refId: string | undefined,
-  adultTerms: AdultTermsAcceptance | null
+  adultTerms: AdultTermsAcceptance | null,
+  releaseAt?: number | null
 ): string {
   const base = refId ? `plan:${planId}|ref:${refId}` : `plan:${planId}`;
-  if (!adultTerms) return base;
-  return `${base}|adult:1|at:${encodeURIComponent(adultTerms.acceptedAt)}|ip:${encodeURIComponent(
+  const withRelease =
+    typeof releaseAt === 'number' && Number.isFinite(releaseAt)
+      ? `${base}|rel:${Math.floor(releaseAt)}`
+      : base;
+  if (!adultTerms) return withRelease;
+  return `${withRelease}|adult:1|at:${encodeURIComponent(adultTerms.acceptedAt)}|ip:${encodeURIComponent(
     adultTerms.ip
   )}`;
+}
+
+/** Extrai o agendamento (epoch ms) gravado no external_reference, se houver. */
+function extractReleaseAtFromExternalReference(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const match = raw.match(/(?:^|\|)rel:(\d{10,16})(?:\||$)/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
 }
 
 function parseAdultTermsFromExternalReference(raw: unknown): AdultTermsAcceptance | null {
@@ -3577,7 +3673,26 @@ export function createApp() {
       res.status(402).json({valid: false, error: 'Token de acesso ausente ou inválido.'});
       return;
     }
+    // Agendamento: antes de releaseAt o link fica bloqueado, salvo bypass explícito
+    // (?antecipar=1 enviado pelo cliente após o pai confirmar a antecipação).
+    const releaseAt = validPayload.releaseAt ?? null;
+    // Só vale liberação antecipada registrada no servidor pelo responsável autenticado.
+    // O parâmetro `antecipar` enviado pelo cliente sozinho NÃO libera nada.
+    const earlyReleased = earlyReleasedPaymentIds.has(validPayload.pid);
+    if (releaseAt !== null && releaseAt > Date.now() && !earlyReleased) {
+      res.status(423).json({
+        valid: false,
+        locked: true,
+        releaseAt,
+        pid: validPayload.pid,
+        planId: validPayload.plan,
+        childName: validPayload.childName,
+        error: 'Este presente ainda não foi liberado. Volte no horário agendado.',
+      });
+      return;
+    }
     res.json({
+      releaseAt,
       valid: true,
       pid: validPayload.pid,
       planId: validPayload.plan,
@@ -3597,6 +3712,34 @@ export function createApp() {
     });
   });
 
+  // Liberação antecipada: somente o responsável autenticado (cookie de sessão) pode
+  // antecipar a entrega de um presente agendado que ele mesmo comprou/salvou.
+  app.post('/api/pay/early-release', (req: Request, res: Response) => {
+    const cookies = parseCookies(req);
+    const cookieParentId = verifyParentSessionCookie(cookies.santa_parent_session);
+    const body = (req.body || {}) as {token?: string};
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    const payload = verifyEntitlementToken(token);
+    if (!payload) {
+      res.status(402).json({valid: false, error: 'Token de acesso ausente ou inválido.'});
+      return;
+    }
+    if (!cookieParentId || !parentsMap.has(cookieParentId)) {
+      res.status(401).json({error: 'Faça login como responsável para antecipar a entrega.'});
+      return;
+    }
+    const account = parentsMap.get(cookieParentId)!;
+    const owns =
+      account.magics.some((m) => m.token === token) ||
+      (typeof payload.ref === 'string' && payload.ref === account.parentId);
+    if (!owns) {
+      res.status(403).json({error: 'Este presente não pertence à sua conta.'});
+      return;
+    }
+    earlyReleasedPaymentIds.add(payload.pid);
+    res.json({ok: true, pid: payload.pid, releaseAt: payload.releaseAt ?? null});
+  });
+
   app.post('/api/pay/create-link', checkPayLinkRateLimit, async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as {
@@ -3605,6 +3748,7 @@ export function createApp() {
         parentName?: unknown;
         parentEmail?: unknown;
         adultTermsAccepted?: unknown;
+        releaseAt?: unknown;
       };
       const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
       if (!rawPlanId || !(rawPlanId in PLAN_PRICES_BRL)) {
@@ -3615,6 +3759,13 @@ export function createApp() {
       const planId = rawPlanId as PlanId;
       const planSpec = PLAN_PRICES_BRL[planId];
       const refId = sanitizeRefId(body.ref);
+      const requestedReleaseAt = parseReleaseAt(body.releaseAt);
+      if (requestedReleaseAt !== null && !isReleaseAtWindowValid(requestedReleaseAt)) {
+        res.status(400).json({
+          error: 'Horário de entrega inválido. Escolha um horário futuro até 06/01/2027 (horário de Brasília).',
+        });
+        return;
+      }
       const parentName = typeof body.parentName === 'string' ? body.parentName.trim() : '';
       const parentEmail =
         typeof body.parentEmail === 'string' ? body.parentEmail.trim().toLowerCase() : '';
@@ -3649,7 +3800,12 @@ export function createApp() {
         return;
       }
 
-      const externalReference = buildCheckoutExternalReference(planId, refId, adultTerms);
+      const externalReference = buildCheckoutExternalReference(
+        planId,
+        refId,
+        adultTerms,
+        requestedReleaseAt
+      );
       if (adultTerms) {
         if (pendingAdultTermsByExternalReference.size >= 500) {
           pendingAdultTermsByExternalReference.clear();
@@ -3740,10 +3896,18 @@ export function createApp() {
         parentCpfCnpj?: unknown;
         ref?: unknown;
         adultTermsAccepted?: unknown;
+        releaseAt?: unknown;
       };
       const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
       if (!rawPlanId || !(rawPlanId in PLAN_PRICES_BRL)) {
         res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia, audio, recado ou zueira.'});
+        return;
+      }
+      const requestedReleaseAt = parseReleaseAt(body.releaseAt);
+      if (requestedReleaseAt !== null && !isReleaseAtWindowValid(requestedReleaseAt)) {
+        res.status(400).json({
+          error: 'Horário de entrega inválido. Escolha um horário futuro até 06/01/2027 (horário de Brasília).',
+        });
         return;
       }
 
@@ -3783,7 +3947,12 @@ export function createApp() {
       }
 
       const refId = sanitizeRefId(body.ref);
-      const externalReference = buildCheckoutExternalReference(planId, refId, adultTerms);
+      const externalReference = buildCheckoutExternalReference(
+        planId,
+        refId,
+        adultTerms,
+        requestedReleaseAt
+      );
       if (adultTerms) {
         if (pendingAdultTermsByExternalReference.size >= 500) {
           pendingAdultTermsByExternalReference.clear();
@@ -3866,6 +4035,7 @@ export function createApp() {
           customerEmail: parentEmail,
           ref: refId,
           createdAt: new Date().toISOString(),
+          releaseAt: requestedReleaseAt,
           ...(adultTerms
             ? {
                 adultTermsAccepted: true,
@@ -4012,6 +4182,12 @@ export function createApp() {
 
       const now = Date.now();
       const expiresAtMs = now + 7 * 24 * 60 * 60 * 1000;
+      const resolvedReleaseAt =
+        webhookRecord?.releaseAt ??
+        existingBuyer?.releaseAt ??
+        pendingMeta?.releaseAt ??
+        extractReleaseAtFromExternalReference(apiPaymentData?.external_reference) ??
+        null;
       const token =
         webhookRecord?.token ||
         signEntitlementToken({
@@ -4023,7 +4199,8 @@ export function createApp() {
           exp: expiresAtMs,
           expiresAt: expiresAtMs,
           ...(finalRef ? {ref: finalRef} : {}),
-...adultTermsFields,
+          ...(resolvedReleaseAt !== null ? {releaseAt: resolvedReleaseAt} : {}),
+          ...adultTermsFields,
         });
 
       const source: PaidPaymentRecord['source'] =
@@ -4047,8 +4224,9 @@ export function createApp() {
         ref: finalRef,
         token,
         expiresAtMs,
+        releaseAt: resolvedReleaseAt,
         paidAt: apiPaymentData?.date_approved || existingBuyer?.timestamps?.paidAt,
-...adultTermsFields,
+        ...adultTermsFields,
       });
 
       paidPayments.set(paymentId, {
@@ -4062,6 +4240,7 @@ export function createApp() {
         verifiedAt: new Date().toISOString(),
         source,
         token,
+        releaseAt: resolvedReleaseAt,
       });
 
       if (finalRef) {
@@ -4244,6 +4423,11 @@ export function createApp() {
       : {};
     const now = Date.now();
     const expiresAtMs = now + 7 * 24 * 60 * 60 * 1000;
+    const webhookReleaseAt =
+      existingDoc?.releaseAt ??
+      existingMem?.releaseAt ??
+      extractReleaseAtFromExternalReference(apiPayment?.external_reference) ??
+      null;
     const token =
       existingMem?.token ||
       signEntitlementToken({
@@ -4255,6 +4439,7 @@ export function createApp() {
         exp: expiresAtMs,
         expiresAt: expiresAtMs,
         ...(ref ? {ref} : {}),
+        ...(webhookReleaseAt !== null ? {releaseAt: webhookReleaseAt} : {}),
         ...adultTermsFields,
       });
 
@@ -4274,6 +4459,7 @@ export function createApp() {
       ref,
       token,
       expiresAtMs,
+      releaseAt: webhookReleaseAt,
       paidAt: apiPayment?.date_approved,
       ...adultTermsFields,
     });
@@ -4286,6 +4472,7 @@ export function createApp() {
       customerEmail: buyer.email || undefined,
       customerName: buyer.name || undefined,
       ref,
+      releaseAt: webhookReleaseAt,
       verifiedAt: new Date().toISOString(),
       source: existingMem?.source === 'api' ? 'both' : existingMem?.source || 'webhook',
       token,
@@ -4313,7 +4500,9 @@ export function createApp() {
         planId?: PlanId;
         ref?: string;
         adultTermsAccepted?: unknown;
+        releaseAt?: unknown;
       };
+      const requestedReleaseAt = parseReleaseAt(body.releaseAt);
       const paymentId = typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
       if (!paymentId || !/^[A-Za-z0-9_-]{3,80}$/.test(paymentId)) {
         res.status(400).json({paid: false, error: 'ID do pagamento inválido.'});
@@ -4445,6 +4634,12 @@ export function createApp() {
 
       const now = Date.now();
       const expiresAtMs = now + 7 * 24 * 60 * 60 * 1000;
+      const resolvedReleaseAt =
+        webhookRecord?.releaseAt ??
+        existingBuyer?.releaseAt ??
+        pendingMeta?.releaseAt ??
+        extractReleaseAtFromExternalReference(apiPaymentData?.external_reference) ??
+        requestedReleaseAt;
       const token =
         webhookRecord?.token ||
         signEntitlementToken({
@@ -4456,6 +4651,7 @@ export function createApp() {
           exp: expiresAtMs,
           expiresAt: expiresAtMs,
           ...(finalRef ? {ref: finalRef} : {}),
+          ...(resolvedReleaseAt !== null ? {releaseAt: resolvedReleaseAt} : {}),
           ...adultTermsFields,
         });
 
@@ -4483,6 +4679,7 @@ export function createApp() {
         ref: finalRef,
         token,
         expiresAtMs,
+        releaseAt: resolvedReleaseAt,
         paidAt: apiPaymentData?.date_approved || existingBuyer?.timestamps?.paidAt,
         ...adultTermsFields,
       });
@@ -4496,6 +4693,7 @@ export function createApp() {
         customerEmail: buyer.email || undefined,
         ref: finalRef,
         verifiedAt: new Date().toISOString(),
+        releaseAt: resolvedReleaseAt,
         source,
         token,
       });
@@ -6985,6 +7183,9 @@ async function startServer() {
 
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`Chamada Mágica do Papai Noel running on http://0.0.0.0:${PORT}`);
+      void hydrateReferralConversions().then((restored) => {
+        if (restored > 0) console.log(`Indicações reidratadas: ${restored} conversões.`);
+      });
 
       // Lightweight self keep-alive ping every 4 minutes to avoid cold-start sleep
       const keepAliveTimer = setInterval(() => {

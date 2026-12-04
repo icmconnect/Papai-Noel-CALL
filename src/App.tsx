@@ -55,6 +55,10 @@ import {
   ZueiraTheme,
 } from './types';
 import {buildFaqSchemaJsonLd, FAQ_ITEMS} from './data/faq';
+import {readReferralId, storeReferralId} from './utils/referral';
+import {ReleaseCountdownScreen} from './components/ReleaseCountdownScreen';
+import {DeliveryActions} from './components/DeliveryActions';
+import {isScheduledRelease} from './utils/scheduling';
 import {playSantaAudio, stopCurrentSantaVoice, unlockAudioContext} from './utils/audioEngine';
 
 const DEFAULT_CONFIG: CallConfig = {
@@ -127,7 +131,6 @@ const TRUST_PAGE_SEO: Record<
 const PENDING_CHECKOUT_KEY = 'santa_pending_checkout';
 const LAST_PAYMENT_ID_KEY = 'santa_last_payment_id';
 const ADMIN_TOKEN_SESSION_KEY = 'santa_admin_token';
-const REF_STORAGE_KEY = 'santa_ref_id';
 const SAVED_MAGICS_KEY = 'santa_my_magics';
 const CUSTOM_AUDIO_DRAFT_KEY = 'santa_custom_audio_draft';
 const CUSTOM_AUDIO_ADULT_TERMS_KEY = 'santa_custom_audio_adult_terms';
@@ -521,23 +524,9 @@ export default function App() {
     const params =
       typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     const urlRef = params?.get('ref')?.trim() || '';
-    let storedRef = '';
-    if (typeof window !== 'undefined') {
-      if (urlRef) {
-        try {
-          sessionStorage.setItem(REF_STORAGE_KEY, urlRef);
-        } catch {
-          // Ignore
-        }
-        storedRef = urlRef;
-      } else {
-        try {
-          storedRef = sessionStorage.getItem(REF_STORAGE_KEY) || '';
-        } catch {
-          storedRef = '';
-        }
-      }
-    }
+    // ?ref= válido é gravado no localStorage (persistente) e no sessionStorage (legado).
+    // Sem ?ref= na URL, reaproveitamos o código salvo em visitas anteriores.
+    let storedRef = urlRef ? storeReferralId(urlRef) : readReferralId();
 
     const mpCollectionStatus = (params?.get('collection_status') || '').trim().toLowerCase();
     const mpPaymentStatus = (params?.get('status') || '').trim().toLowerCase();
@@ -736,6 +725,21 @@ export default function App() {
   const [debugError, setDebugError] = useState<string | null>(null);
 
   const [parentProfile, setParentProfile] = useState<ParentProfileStats | null>(null);
+  // Agendamento: link ainda bloqueado até releaseAt (exibe ReleaseCountdownScreen).
+  const [scheduleLock, setScheduleLock] = useState<{
+    releaseAtMs: number;
+    token: string;
+    childName?: string;
+    planId?: PlanId;
+  } | null>(null);
+  // Dados da entrega confirmada (link + agendamento) para a tela pós-pagamento.
+  const [postPayDelivery, setPostPayDelivery] = useState<{
+    shareUrl: string;
+    releaseAtMs: number | null;
+    childName: string;
+  } | null>(null);
+  const [isReleasingEarly, setIsReleasingEarly] = useState(false);
+  const [earlyReleaseError, setEarlyReleaseError] = useState<string | null>(null);
   const [showPostPayRegister, setShowPostPayRegister] = useState<boolean>(false);
   const [regName, setRegName] = useState('');
   const [regPhone, setRegPhone] = useState('');
@@ -1333,6 +1337,8 @@ export default function App() {
             token?: string;
             planId?: PlanId;
             error?: string;
+            magicLink?: string;
+            releaseAt?: number | null;
           };
           if (!res.ok || !data.paid || !data.token || !data.planId) {
             throw new Error(data.error || 'Não foi possível confirmar o pagamento no Mercado Pago.');
@@ -1379,6 +1385,14 @@ export default function App() {
             }
           } else {
             setConfig((prev) => ({...prev, planId: data.planId!}));
+            // Guarda o link absoluto e o agendamento para o DeliveryActions pós-pagamento.
+            if (data.magicLink && typeof window !== 'undefined') {
+              setPostPayDelivery({
+                shareUrl: new URL(data.magicLink, window.location.origin).toString(),
+                releaseAtMs: typeof data.releaseAt === 'number' ? data.releaseAt : null,
+                childName: initialState.config.childName || '',
+              });
+            }
             setShowPostPayRegister(true);
             screenRef.current = 'parent';
             setScreen('parent');
@@ -1477,7 +1491,20 @@ export default function App() {
               debug?: boolean;
               childName?: string;
               error?: string;
+              releaseAt?: number;
             };
+            if (res.status === 423 && typeof data.releaseAt === 'number') {
+              // Agendamento: link bloqueado até releaseAt. Mostra a contagem regressiva
+              // em vez da chamada/áudio. Não há bypass pela URL: só o early-release autenticado.
+              setScheduleLock({
+                releaseAtMs: data.releaseAt,
+                token: activeLinkToken,
+                childName: data.childName,
+                planId: data.planId,
+              });
+              setIsConfirmingPayment(false);
+              return;
+            }
             if (res.ok && data.valid && data.planId) {
               validatedPlanId = data.planId;
               validatedAsDebug = Boolean(data.debug);
@@ -2140,6 +2167,55 @@ export default function App() {
         </div>
       )}
 
+      {/* Agendamento: link ainda bloqueado até o horário combinado */}
+      {scheduleLock && (
+        <ReleaseCountdownScreen
+          releaseAtMs={scheduleLock.releaseAtMs}
+          childName={scheduleLock.childName}
+          planLabel={
+            scheduleLock.planId === 'audio'
+              ? 'mensagem de áudio'
+              : scheduleLock.planId === 'recado' || scheduleLock.planId === 'zueira'
+                ? 'mensagem em áudio'
+                : 'chamada'
+          }
+          isReleasing={isReleasingEarly}
+          error={earlyReleaseError}
+          onReleaseNow={async () => {
+            setIsReleasingEarly(true);
+            setEarlyReleaseError(null);
+            try {
+              const res = await fetch('/api/pay/early-release', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({token: scheduleLock.token}),
+              });
+              const data = (await res.json().catch(() => ({}))) as {ok?: boolean; error?: string};
+              if (!res.ok || !data.ok) {
+                throw new Error(
+                  data.error ||
+                    'Não foi possível antecipar a entrega. Entre na Área dos Pais com o mesmo e-mail da compra.'
+                );
+              }
+              // Liberação registrada no servidor: refaz o bootstrap com o link já liberado.
+              setScheduleLock(null);
+              window.location.reload();
+            } catch (err) {
+              setEarlyReleaseError(
+                err instanceof Error ? err.message : 'Erro ao antecipar a entrega.'
+              );
+            } finally {
+              setIsReleasingEarly(false);
+            }
+          }}
+          onBackHome={() => {
+            setScheduleLock(null);
+            setEarlyReleaseError(null);
+            setScreen('home');
+          }}
+        />
+      )}
+
       {/* Payment Error Notice */}
       {paymentConfirmError && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
@@ -2259,6 +2335,36 @@ export default function App() {
                 Voltar ao Início
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Entrega pós-pagamento: WhatsApp + alarme .ics com o link do presente */}
+      {postPayDelivery && screen === 'parent' && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-40 p-4 sm:p-6 pointer-events-none"
+          role="region"
+          aria-label="Entrega do presente"
+        >
+          <div className="pointer-events-auto mx-auto w-full max-w-md space-y-2">
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setPostPayDelivery(null)}
+                className="min-h-[36px] px-3 rounded-lg bg-[#13151C] border border-white/15 text-[11px] text-[#C7C2B6] hover:bg-white/5 cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+            <DeliveryActions
+              childName={postPayDelivery.childName}
+              releaseAtMs={postPayDelivery.releaseAtMs}
+              shareUrl={postPayDelivery.shareUrl}
+              kindLabel={
+                PLANS.find((p) => p.id === initialState.config.planId)?.title?.toLowerCase() ||
+                'chamada'
+              }
+            />
           </div>
         </div>
       )}
