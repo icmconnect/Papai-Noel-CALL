@@ -3486,6 +3486,12 @@ const checkCustomAudioRateLimit = createIpRateLimiter(
 
 const payPixIpHits = new Map<string, number[]>();
 const payLinkIpHits = new Map<string, number[]>();
+const payCouponIpHits = new Map<string, number[]>();
+const checkPayCouponRateLimit = createIpRateLimiter(
+  payCouponIpHits,
+  10,
+  'Muitas tentativas de cupom em seguida. Aguarde um minuto e tente novamente.'
+);
 
 const checkPayPixRateLimit = createIpRateLimiter(
   payPixIpHits,
@@ -3498,6 +3504,87 @@ const checkPayLinkRateLimit = createIpRateLimiter(
   12,
   'Muitas solicitações de checkout em seguida. Aguarde um minuto e tente novamente.'
 );
+
+// ---------------------------------------------------------------------------
+// Cupom VIP / Parceria (100% OFF com limite de usos)
+// Configuração: VIP_COUPON_CODES="CODIGO:LIMITE,OUTRO:LIMITE" (ex: NOELVIP:10).
+// Sem a variável definida, usa o cupom padrão NOELVIP2026:10.
+// ---------------------------------------------------------------------------
+const VIP_COUPON_DEFAULT_CODE = 'NOELVIP2026';
+const VIP_COUPON_DEFAULT_LIMIT = 10;
+const VIP_COUPON_MAX_LIMIT = 100;
+const VIP_COUPON_CODE_REGEX = /^[A-Z0-9_-]{3,40}$/;
+const VIP_COUPON_USES_COLLECTION = 'vip_coupon_uses';
+const vipCouponUsesMemory = new Map<string, number>();
+
+function normalizeVipCouponCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const code = raw.trim().toUpperCase();
+  return VIP_COUPON_CODE_REGEX.test(code) ? code : null;
+}
+
+function getVipCouponCatalog(): Map<string, number> {
+  const catalog = new Map<string, number>();
+  const raw = process.env.VIP_COUPON_CODES;
+  if (raw === undefined || raw.trim() === '') {
+    catalog.set(VIP_COUPON_DEFAULT_CODE, VIP_COUPON_DEFAULT_LIMIT);
+    return catalog;
+  }
+  for (const entry of raw.split(',')) {
+    if (!entry.trim()) continue;
+    const parts = entry.split(':');
+    const code = normalizeVipCouponCode(parts[0]);
+    const limit = Number((parts[1] || '').trim());
+    if (
+      !code ||
+      parts.length !== 2 ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > VIP_COUPON_MAX_LIMIT
+    ) {
+      console.warn('VIP_COUPON_CODES: entrada ignorada (formato esperado CODIGO:LIMITE).');
+      continue;
+    }
+    catalog.set(code, limit);
+  }
+  return catalog;
+}
+
+type VipCouponReservation = {ok: boolean; used: number};
+
+/**
+ * Reserva um uso do cupom de forma atômica. Com Firestore, usa transação (fail-closed:
+ * se o Firestore falhar, o cupom NÃO é liberado). Sem Firestore, usa contador em memória.
+ */
+async function reserveVipCouponUse(code: string, limit: number): Promise<VipCouponReservation> {
+  const db = getFirestoreDb();
+  if (db) {
+    const ref = db.collection(VIP_COUPON_USES_COLLECTION).doc(code);
+    const reservation = await db.runTransaction<VipCouponReservation>(async (tx) => {
+      const snap = await tx.get(ref);
+      const stored = snap.exists ? Number((snap.data() as {used?: unknown}).used) : 0;
+      const used = Number.isFinite(stored) && stored > 0 ? stored : 0;
+      if (used >= limit) {
+        return {ok: false, used};
+      }
+      tx.set(
+        ref,
+        {used: used + 1, limit, updatedAt: new Date().toISOString()},
+        {merge: true}
+      );
+      return {ok: true, used: used + 1};
+    });
+    vipCouponUsesMemory.set(code, reservation.used);
+    return reservation;
+  }
+
+  const current = vipCouponUsesMemory.get(code) ?? 0;
+  if (current >= limit) {
+    return {ok: false, used: current};
+  }
+  vipCouponUsesMemory.set(code, current + 1);
+  return {ok: true, used: current + 1};
+}
 
 export function createApp() {
   const app = express();
@@ -3738,6 +3825,101 @@ export function createApp() {
     }
     earlyReleasedPaymentIds.add(payload.pid);
     res.json({ok: true, pid: payload.pid, releaseAt: payload.releaseAt ?? null});
+  });
+
+  app.post('/api/pay/redeem-coupon', checkPayCouponRateLimit, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        code?: unknown;
+        planId?: unknown;
+        adultTermsAccepted?: unknown;
+        releaseAt?: unknown;
+      };
+      const code = normalizeVipCouponCode(body.code);
+      if (!code) {
+        res.status(400).json({paid: false, error: 'Informe um cupom válido.'});
+        return;
+      }
+      const limit = getVipCouponCatalog().get(code);
+      if (limit === undefined) {
+        res.status(404).json({paid: false, error: 'Cupom inválido.'});
+        return;
+      }
+
+      const rawPlanId = typeof body.planId === 'string' ? body.planId.trim() : '';
+      if (!rawPlanId || !(rawPlanId in PLAN_PRICES_BRL)) {
+        res.status(400).json({error: 'planId inválido. Escolha 15s, 30s, 60s, familia, audio, recado ou zueira.'});
+        return;
+      }
+      const planId = rawPlanId as PlanId;
+
+      const requestedReleaseAt = parseReleaseAt(body.releaseAt);
+      if (requestedReleaseAt !== null && !isReleaseAtWindowValid(requestedReleaseAt)) {
+        res.status(400).json({
+          error: 'Horário de entrega inválido. Escolha um horário futuro até 06/01/2027 (horário de Brasília).',
+        });
+        return;
+      }
+
+      const adultTerms =
+        planId === 'zueira' ? resolveAdultTermsAcceptance(req, body.adultTermsAccepted) : null;
+      if (planId === 'zueira' && !adultTerms) {
+        res.status(400).json({
+          requiresAdultTerms: true,
+          error:
+            'Marque o aceite dos termos +18 (maioridade e responsabilidade pelo conteúdo) antes de liberar o Noel Zueira.',
+        });
+        return;
+      }
+      const adultTermsFields = adultTerms
+        ? {
+            adultTermsAccepted: true,
+            adultTermsAcceptedAt: adultTerms.acceptedAt,
+            adultTermsAcceptedIp: adultTerms.ip,
+          }
+        : {};
+
+      const reservation = await reserveVipCouponUse(code, limit);
+      if (!reservation.ok) {
+        res.status(410).json({
+          paid: false,
+          couponExhausted: true,
+          error: 'Este cupom já atingiu o limite de usos.',
+        });
+        return;
+      }
+
+      const paymentId = `vip_${crypto.randomBytes(8).toString('hex')}`;
+      const now = Date.now();
+      const expiresAtMs = now + 7 * 24 * 60 * 60 * 1000;
+      const token = signEntitlementToken({
+        pid: paymentId,
+        plan: planId,
+        planId,
+        paid: true,
+        iat: now,
+        exp: expiresAtMs,
+        expiresAt: expiresAtMs,
+        ...(requestedReleaseAt !== null ? {releaseAt: requestedReleaseAt} : {}),
+        ...adultTermsFields,
+      });
+
+      console.info(
+        `VIP coupon redeemed (${reservation.used}/${limit}) for plan ${planId}.`
+      );
+      res.json({
+        paid: true,
+        status: 'approved',
+        paymentId,
+        planId,
+        token,
+        magicLink: `/?chamada=true&token=${encodeURIComponent(token)}`,
+        couponRemaining: Math.max(0, limit - reservation.used),
+        ...adultTermsFields,
+      });
+    } catch (err) {
+      res.status(500).json({paid: false, error: extractReadableError(err)});
+    }
   });
 
   app.post('/api/pay/create-link', checkPayLinkRateLimit, async (req: Request, res: Response) => {

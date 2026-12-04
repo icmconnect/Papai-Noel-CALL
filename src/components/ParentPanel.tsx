@@ -29,6 +29,7 @@ import {
 import {playSantaAudio, stopSantaAudioWithFade, unlockAudioContext} from '../utils/audioEngine';
 import {DateTimeSelector} from './DateTimeSelector';
 import {DeliveryActions} from './DeliveryActions';
+import {VipCouponField, type VipCouponRedeemedPayload} from './VipCouponField';
 import {readReferralId, resolveRefForCheckout} from '../utils/referral';
 
 interface ParentPanelProps {
@@ -521,6 +522,34 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
       );
       setIsRedirectingCard(false);
     }
+  };
+
+  // Cupom VIP / Parceria validado: executa exatamente o mesmo fluxo pós-pagamento do polling PIX.
+  const handleVipCouponRedeemed = (payload: VipCouponRedeemedPayload) => {
+    const cleanEmail = pixParentEmail.trim().toLowerCase();
+    const nextConfig: CallConfig = {
+      ...config,
+      planId: payload.planId,
+      ...(cleanEmail ? {parentEmail: cleanEmail} : {}),
+    };
+    onChange(nextConfig);
+    try {
+      sessionStorage.setItem(
+        PENDING_CHECKOUT_STORAGE_KEY,
+        JSON.stringify({
+          config: nextConfig,
+          ref: referrerId || undefined,
+          savedAt: Date.now(),
+        })
+      );
+      sessionStorage.removeItem(LAST_PAYMENT_ID_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    setCheckoutModalPlanId(null);
+    setPixData(null);
+    setPixError(null);
+    onPaymentConfirmed?.({token: payload.token, planId: payload.planId});
   };
 
   const handleGenerateMagicLink = async () => {
@@ -1522,6 +1551,11 @@ export const ParentPanel: React.FC<ParentPanelProps> = ({
                     </>
                   )}
                 </button>
+                <VipCouponField
+                  planId={checkoutModalPlanId}
+                  releaseAt={checkoutReleaseAt}
+                  onRedeemed={handleVipCouponRedeemed}
+                />
               </form>
             ) : (
               <div className="space-y-4 text-center">

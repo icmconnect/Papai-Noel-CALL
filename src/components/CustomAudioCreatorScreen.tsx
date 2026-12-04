@@ -25,6 +25,7 @@ import {
   ZUEIRA_THEME_OPTIONS,
   ZueiraTheme,
 } from '../types';
+import {VipCouponField, type VipCouponRedeemedPayload} from './VipCouponField';
 
 interface CustomAudioCreatorScreenProps {
   mode: CustomAudioMode;
@@ -333,6 +334,20 @@ export const CustomAudioCreatorScreen: React.FC<CustomAudioCreatorScreenProps> =
       setIsRedirectingCard(false);
     }
   };
+
+  // Cupom VIP / Parceria validado: mesmo fluxo pós-pagamento do polling PIX (gera o áudio na hora).
+  const handleVipCouponRedeemed = useCallback(
+    (payload: VipCouponRedeemedPayload) => {
+      if (autoGenerateStartedRef.current) return;
+      autoGenerateStartedRef.current = true;
+      setPaidToken(payload.token);
+      setIsPaymentOpen(false);
+      setPixData(null);
+      setPixError(null);
+      void generateAudio(payload.token);
+    },
+    [generateAudio]
+  );
 
   // Polling do PIX: ao aprovar, gera o áudio imediatamente.
   useEffect(() => {
@@ -722,6 +737,11 @@ export const CustomAudioCreatorScreen: React.FC<CustomAudioCreatorScreenProps> =
                   )}
                   <span>Pagar com Cartão (Mercado Pago)</span>
                 </button>
+                <VipCouponField
+                  planId={mode}
+                  adultTermsAccepted={adultTermsAccepted}
+                  onRedeemed={handleVipCouponRedeemed}
+                />
               </form>
             ) : (
               <div className="space-y-3">
