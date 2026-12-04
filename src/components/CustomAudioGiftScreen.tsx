@@ -422,6 +422,19 @@ export const CustomAudioGiftScreen: React.FC<CustomAudioGiftScreenProps> = ({
                 </button>
               )}
 
+              <button
+                type="button"
+                onClick={() => onCreateNew(mode)}
+                className={`w-full min-h-[52px] rounded-2xl text-sm font-bold flex items-center justify-center gap-2 transition-all active:scale-[0.98] cursor-pointer border ${
+                  isRecado
+                    ? 'border-[#D4AF37]/60 bg-[#1B1810] text-[#F5D97E] hover:bg-[#262114]'
+                    : 'border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-100 hover:bg-fuchsia-500/25'
+                }`}
+              >
+                <Gift className="w-4 h-4" aria-hidden="true" />
+                <span>{isRecado ? 'Quero criar o meu Recado Mágico' : 'Quero criar a minha zueira'}</span>
+              </button>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <a
                   href={whatsappHref}

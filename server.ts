@@ -121,10 +121,31 @@ const lastChildCallScripts = new Map<
   {greetingText: string; bridgeText: string; farewellText: string}
 >();
 
-const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+// Chave HMAC DETERMINÍSTICA: idêntica em todas as instâncias serverless (Vercel).
+// Sem env de segredo, deriva via SHA-256 de MERCADOPAGO_WEBHOOK_SECRET ||
+// ELEVENLABS_API_KEY || seed fixo. Nenhum link mágico invalida entre instâncias.
+const FALLBACK_SECRET_SEED = 'noelchama-fallback-secret-2026';
+function deriveDeterministicHmacSecret(): string {
+  const seed =
+    (process.env.MERCADOPAGO_WEBHOOK_SECRET || '').trim() ||
+    (process.env.ELEVENLABS_API_KEY || '').trim() ||
+    FALLBACK_SECRET_SEED;
+  return crypto.createHash('sha256').update(seed).digest('hex');
+}
+const DETERMINISTIC_HMAC_SECRET = deriveDeterministicHmacSecret();
+// Recado Mágico e Noel Zueira continuam válidos até 06/01/2027 (fim do horário de Brasília).
+const CUSTOM_AUDIO_LINK_VALID_UNTIL_MS = Date.parse('2027-01-06T23:59:59-03:00');
+function isCustomAudioPlan(plan: string | undefined): boolean {
+  return plan === 'recado' || plan === 'zueira';
+}
 function getHmacSecret(): string {
-  const envSecret = (process.env.SECRET || '').trim();
-  return envSecret || EPHEMERAL_FALLBACK_SECRET;
+  const envSecret = (
+    process.env.ENTITLEMENT_SECRET ||
+    process.env.SESSION_SECRET ||
+    process.env.SECRET ||
+    ''
+  ).trim();
+  return envSecret || DETERMINISTIC_HMAC_SECRET;
 }
 
 interface EntitlementPayload {
@@ -747,7 +768,15 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 }
 
 function signEntitlementToken(payload: EntitlementPayload): string {
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const finalPayload: EntitlementPayload =
+    isCustomAudioPlan(payload.plan) && payload.exp < CUSTOM_AUDIO_LINK_VALID_UNTIL_MS
+      ? {
+          ...payload,
+          exp: CUSTOM_AUDIO_LINK_VALID_UNTIL_MS,
+          expiresAt: CUSTOM_AUDIO_LINK_VALID_UNTIL_MS,
+        }
+      : payload;
+  const encoded = Buffer.from(JSON.stringify(finalPayload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', getHmacSecret()).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
@@ -796,6 +825,10 @@ function verifyEntitlementToken(
         : typeof parsed.expiresAt === 'number'
           ? parsed.expiresAt
           : 0;
+    // Recado/Zueira: o link vale até 06/01/2027, mesmo para tokens emitidos com exp de 7 dias.
+    const effectiveExp = isCustomAudioPlan(resolvedPlan)
+      ? Math.max(resolvedExp, CUSTOM_AUDIO_LINK_VALID_UNTIL_MS)
+      : resolvedExp;
     const resolvedReleaseAt =
       typeof parsed.releaseAt === 'number'
         ? parsed.releaseAt
@@ -808,7 +841,7 @@ function verifyEntitlementToken(
       typeof parsed.pid !== 'string' ||
       !parsed.pid ||
       typeof resolvedPlan !== 'string' ||
-      resolvedExp <= Date.now()
+      effectiveExp <= Date.now()
     ) {
       return null;
     }
@@ -822,7 +855,7 @@ function verifyEntitlementToken(
     return {
       ...(parsed as EntitlementPayload),
       plan: resolvedPlan,
-      exp: resolvedExp,
+      exp: effectiveExp,
       releaseAt: resolvedReleaseAt,
     };
   } catch {
@@ -3400,6 +3433,163 @@ function resolveZueiraTheme(raw: unknown): ZueiraTheme {
   return (ZUEIRA_THEMES as readonly string[]).includes(value)
     ? (value as ZueiraTheme)
     : 'livre';
+}
+
+// ---------------------------------------------------------------------------
+// Link curto de Recado Mágico / Noel Zueira: /p/<shortId> (8 caracteres).
+// Persistido em Firestore (magic_links/{shortId}) com espelho em memória.
+// ---------------------------------------------------------------------------
+const MAGIC_LINKS_COLLECTION = 'magic_links';
+const MAGIC_SHORT_ID_LENGTH = 8;
+const MAGIC_SHORT_ID_ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const MAGIC_SHORT_ID_PATTERN = /^[A-Za-z0-9]{8}$/;
+const MAGIC_SHORT_LINKS_MEMORY_MAX = 5000;
+
+interface MagicShortLinkRecord {
+  shortId: string;
+  mode: CustomAudioMode;
+  planId: PlanId;
+  recipientName: string;
+  message: string;
+  audioText: string;
+  theme: RecadoTheme;
+  zueiraTheme: ZueiraTheme;
+  token: string;
+  releaseAt: number | null;
+  ref?: string;
+  createdAt: string;
+  expiresAt: number;
+}
+
+const magicShortLinksMemory = new Map<string, MagicShortLinkRecord>();
+
+function generateMagicShortId(): string {
+  const bytes = crypto.randomBytes(MAGIC_SHORT_ID_LENGTH);
+  let out = '';
+  for (let i = 0; i < MAGIC_SHORT_ID_LENGTH; i++) {
+    out += MAGIC_SHORT_ID_ALPHABET[bytes[i] % MAGIC_SHORT_ID_ALPHABET.length];
+  }
+  return out;
+}
+
+function rememberMagicShortLink(record: MagicShortLinkRecord): void {
+  if (magicShortLinksMemory.size >= MAGIC_SHORT_LINKS_MEMORY_MAX) {
+    const oldestKey = magicShortLinksMemory.keys().next().value;
+    if (oldestKey !== undefined) magicShortLinksMemory.delete(oldestKey);
+  }
+  magicShortLinksMemory.set(record.shortId, record);
+}
+
+async function saveMagicShortLink(
+  data: Omit<MagicShortLinkRecord, 'shortId' | 'createdAt' | 'expiresAt'>
+): Promise<MagicShortLinkRecord> {
+  const db = getFirestoreDb();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const shortId = generateMagicShortId();
+    if (magicShortLinksMemory.has(shortId)) continue;
+    const record: MagicShortLinkRecord = {
+      ...data,
+      shortId,
+      createdAt: new Date().toISOString(),
+      expiresAt: CUSTOM_AUDIO_LINK_VALID_UNTIL_MS,
+    };
+    if (db) {
+      try {
+        // create() falha com ALREADY_EXISTS (gRPC 6) em colisão: tenta outro ID.
+        await db.collection(MAGIC_LINKS_COLLECTION).doc(shortId).create(record);
+      } catch (err) {
+        if ((err as {code?: number}).code === 6) continue;
+        console.warn('magic_links Firestore write failed; using memory cache:', extractReadableError(err));
+      }
+    }
+    rememberMagicShortLink(record);
+    return record;
+  }
+  throw new Error('Não foi possível gerar o link curto agora. Tente novamente.');
+}
+
+async function findMagicShortLink(shortId: string): Promise<MagicShortLinkRecord | null> {
+  if (!MAGIC_SHORT_ID_PATTERN.test(shortId)) return null;
+  let record = magicShortLinksMemory.get(shortId) || null;
+  if (!record) {
+    const db = getFirestoreDb();
+    if (db) {
+      try {
+        const snap = await db.collection(MAGIC_LINKS_COLLECTION).doc(shortId).get();
+        if (snap.exists) {
+          record = snap.data() as MagicShortLinkRecord;
+          rememberMagicShortLink(record);
+        }
+      } catch (err) {
+        console.warn('magic_links Firestore read failed:', extractReadableError(err));
+      }
+    }
+  }
+  if (!record || record.expiresAt <= Date.now()) return null;
+  return record;
+}
+
+/** URL de retrocompatibilidade (?recado=... / ?zueira=...) sem textos duplicados. */
+function buildLegacyCustomAudioUrl(baseUrl: string, record: MagicShortLinkRecord, ref?: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      mode: record.mode,
+      planId: record.mode,
+      recipientName: record.recipientName,
+      message: record.message,
+      ...(record.mode === 'recado' ? {theme: record.theme} : {zueiraTheme: record.zueiraTheme}),
+    }),
+    'utf8'
+  ).toString('base64url');
+  const params = new URLSearchParams();
+  params.set(record.mode, payload);
+  if (record.token) params.set('token', record.token);
+  if (ref) params.set('ref', ref);
+  return `${baseUrl}/?${params.toString()}`;
+}
+
+function renderMagicShortLinkHtml(params: {
+  title: string;
+  description: string;
+  imageUrl: string;
+  canonicalUrl: string;
+  targetUrl: string;
+}): string {
+  const title = escapeHtmlAttr(params.title);
+  const description = escapeHtmlAttr(params.description);
+  const imageUrl = escapeHtmlAttr(params.imageUrl);
+  const canonicalUrl = escapeHtmlAttr(params.canonicalUrl);
+  const targetUrl = escapeHtmlAttr(params.targetUrl);
+  const targetJs = JSON.stringify(params.targetUrl).replace(/</g, '\\u003c');
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${title}</title>
+<meta name="description" content="${description}" />
+<meta name="robots" content="noindex, follow" />
+<link rel="canonical" href="${canonicalUrl}" />
+<meta property="og:type" content="website" />
+<meta property="og:locale" content="pt_BR" />
+<meta property="og:site_name" content="Noel Chama" />
+<meta property="og:title" content="${title}" />
+<meta property="og:description" content="${description}" />
+<meta property="og:url" content="${canonicalUrl}" />
+<meta property="og:image" content="${imageUrl}" />
+<meta property="og:image:alt" content="Papai Noel com recado mágico de Natal" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="${title}" />
+<meta name="twitter:description" content="${description}" />
+<meta name="twitter:image" content="${imageUrl}" />
+<meta http-equiv="refresh" content="0;url=${targetUrl}" />
+</head>
+<body style="background:#0B0C10;color:#F7F4EC;font-family:sans-serif;text-align:center;padding:40px 16px;">
+<p>Abrindo o presente do Papai Noel…</p>
+<p><a href="${targetUrl}" style="color:#F5D97E;font-weight:bold;">Toque aqui se não abrir sozinho</a></p>
+<script>window.location.replace(${targetJs});</script>
+</body>
+</html>`;
 }
 
 function buildCustomAudioSpokenText(params: {
@@ -7112,23 +7302,21 @@ REGRAS OBRIGATÓRIAS:
         const planId: PlanId = mode;
         const baseUrl = resolveOfficialDomainUrl(req);
 
-        const buildShareUrl = (finalText: string) => {
-          const sharePayload = Buffer.from(
-            JSON.stringify({
-              mode,
-              planId,
-              recipientName,
-              ...(mode === 'recado' ? {theme: recadoTheme} : {zueiraTheme}),
-              message,
-              audioText: finalText,
-            }),
-            'utf8'
-          ).toString('base64url');
-          const params = new URLSearchParams();
-          params.set(mode, sharePayload);
-          if (token) params.set('token', token);
-          if (refId) params.set('ref', refId);
-          return `${baseUrl}/?${params.toString()}`;
+        // Link curto /p/<shortId>: salva a magia (Firestore + memória) e devolve a URL limpa.
+        const buildShareUrl = async (finalText: string): Promise<string> => {
+          const saved = await saveMagicShortLink({
+            mode,
+            planId,
+            recipientName,
+            message,
+            audioText: finalText,
+            theme: recadoTheme,
+            zueiraTheme,
+            token: token || '',
+            releaseAt: entitlement.releaseAt ?? null,
+            ...(refId ? {ref: refId} : {}),
+          });
+          return `${baseUrl}/p/${saved.shortId}`;
         };
 
         const cacheKey = `custom:${mode}|${recipientName.toLowerCase()}|${recadoTheme}|${zueiraTheme}|${message}`;
@@ -7149,7 +7337,7 @@ REGRAS OBRIGATÓRIAS:
             audioMimeType: cached.audioMimeType,
             mimeType: cached.audioMimeType,
             audioText: cached.audioText,
-            shareUrl: buildShareUrl(cached.audioText),
+            shareUrl: await buildShareUrl(cached.audioText),
             useBrowserFallback: false,
             voiceSource: cached.voiceSource,
           });
@@ -7224,7 +7412,7 @@ REGRAS OBRIGATÓRIAS:
           audioMimeType: finalAudioMimeType,
           mimeType: finalAudioMimeType,
           audioText: spokenText,
-          shareUrl: buildShareUrl(spokenText),
+          shareUrl: await buildShareUrl(spokenText),
           useBrowserFallback: false,
           voiceSource: finalAudioBase64 ? finalVoiceSource : 'none',
           usedFallbackAudio,
@@ -7246,6 +7434,62 @@ REGRAS OBRIGATÓRIAS:
 
   registerCustomAudioRoute('/api/santa/recado', 'recado');
   registerCustomAudioRoute('/api/santa/zueira', 'zueira');
+
+  // Link curto com Open Graph dinâmico (WhatsApp/Facebook/X leem as meta tags sem JS).
+  // Quem abre no navegador é redirecionado para a tela do presente (?recado= / ?zueira=).
+  app.get('/p/:shortId', async (req: Request, res: Response) => {
+    try {
+      const shortId = String(req.params.shortId || '');
+      const baseUrl = resolveOfficialDomainUrl(req);
+      const record = await findMagicShortLink(shortId);
+      if (!record) {
+        res
+          .status(404)
+          .type('text/html; charset=utf-8')
+          .send(
+            renderMagicShortLinkHtml({
+              title: 'Link não encontrado | Noel Chama',
+              description: 'Este presente do Papai Noel não existe mais. Crie o seu em noelchama.com.br.',
+              imageUrl: `${baseUrl}/santa-avatar.png`,
+              canonicalUrl: `${baseUrl}/`,
+              targetUrl: `${baseUrl}/`,
+            })
+          );
+        return;
+      }
+
+      const refFromQuery = sanitizeRefId(req.query.ref);
+      const targetUrl = buildLegacyCustomAudioUrl(
+        baseUrl,
+        record,
+        refFromQuery || sanitizeRefId(record.ref)
+      );
+      const isRecado = record.mode === 'recado';
+      const title = isRecado
+        ? `Recado Mágico do Papai Noel para ${record.recipientName}`
+        : `Noel Zueira mandou um recado para ${record.recipientName}`;
+      const description = record.message.length > 160
+        ? `${record.message.slice(0, 157).trimEnd()}...`
+        : record.message;
+
+      res
+        .status(200)
+        .type('text/html; charset=utf-8')
+        .set('Cache-Control', 'public, max-age=300')
+        .send(
+          renderMagicShortLinkHtml({
+            title,
+            description,
+            imageUrl: `${baseUrl}/santa-avatar.png`,
+            canonicalUrl: `${baseUrl}/p/${record.shortId}`,
+            targetUrl,
+          })
+        );
+    } catch (error) {
+      console.error('/p/:shortId error:', extractReadableError(error));
+      res.status(500).type('text/plain; charset=utf-8').send('Erro ao abrir o link.');
+    }
+  });
 
   app.post('/api/parent/magic-link', async (req: Request, res: Response) => {
     try {
