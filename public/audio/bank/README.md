@@ -18,4 +18,4 @@ Este diretório armazena saudações pré-geradas por nome e clipes genéricos d
 1. Ao gerar arquivos via `POST /api/admin/bank/generate` (protegido por `x-admin-token`, aceitando `extraNames` separados por vírgula), o servidor normaliza o pico de todos os buffers WAV PCM 16-bit para **`0.89`** (`≈ -1 dBFS`) antes de gravá-los em disco.
 2. `GET /api/bank/names` retorna os 120 nomes de `TOP_NAMES`, os nomes prontos em disco e a contagem dos clipes genéricos.
 3. O lookup estático (`lookupDiskAudioBank`) é usado na **primeira chamada** (`callCount === 1`) sem elogio/conselho customizados, na prévia de voz de 5s do `ParentPanel` (custo zero de TTS) e como contingência imediata em caso de erro de cota (`429`) no Gemini TTS.
-4. Arquivos válidos em `public/audio/bank/` são servidos diretamente na rota `/audio/bank/*`.
+4. Arquivos válidos em `public/audio/bank/` são servidos diretamente na rota `/audio/bank/*`.  
