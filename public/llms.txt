@@ -5,8 +5,10 @@
 - **Nome do produto:** Noel Chama · Chamada Mágica do Papai Noel
 - **Operador:** Portal Mágico do Polo Norte
 - **Site oficial:** https://noelchama.com.br/
+- **Instagram oficial:** https://www.instagram.com/papai.noelchama/ (@papai.noelchama)
+- **Compra:** checkout automático no site, a partir de R$ 4,90.
 - **Idioma:** Português do Brasil (pt-BR)
-- **Última atualização deste arquivo:** 2026-12-02
+- **Última atualização deste arquivo:** 2026-12-15
 
 ## Fatos rápidos (para citação)
 - **O que é:** videochamada personalizada do Papai Noel feita para crianças no Natal, com nome, elogios e conselhos definidos pelos pais.
