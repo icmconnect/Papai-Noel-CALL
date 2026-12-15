@@ -4,16 +4,67 @@
   "buildCommand": "bun run build",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index" },
-    { "source": "/robots.txt", "destination": "/api/index" },
-    { "source": "/sitemap.xml", "destination": "/api/index" },
-    { "source": "/llms.txt", "destination": "/api/index" },
-    { "source": "/p/(.*)", "destination": "/api/index" },
-    { "source": "/admin", "destination": "/api/index" },
-    { "source": "/debug-call", "destination": "/api/index" },
-    { "source": "/debug-tts", "destination": "/api/index" },
-    { "source": "/((?!api/).*)", "destination": "/index.html" },
-    { "source": "/(.*)", "destination": "/api/index" }
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/robots.txt",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/sitemap.xml",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/llms.txt",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/ligacao-papai-noel-crianca",
+      "destination": "/ligacao-papai-noel-crianca.html"
+    },
+    {
+      "source": "/videochamada-papai-noel",
+      "destination": "/videochamada-papai-noel.html"
+    },
+    {
+      "source": "/papai-noel-amigo-secreto",
+      "destination": "/papai-noel-amigo-secreto.html"
+    },
+    {
+      "source": "/presente-natal-barato-crianca",
+      "destination": "/presente-natal-barato-crianca.html"
+    },
+    {
+      "source": "/p/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/admin",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/debug-call",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/debug-tts",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/((?!api/).*)",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/api/index"
+    }
   ],
-  "functions": { "api/index.ts": { "maxDuration": 60, "memory": 1024 } }
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 60,
+      "memory": 1024
+    }
+  }
 }
