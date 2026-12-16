@@ -3923,6 +3923,13 @@ const checkPayLinkRateLimit = createIpRateLimiter(
   'Muitas solicitações de checkout em seguida. Aguarde um minuto e tente novamente.'
 );
 
+const parentRegisterIpHits = new Map<string, number[]>();
+const checkParentRegisterRateLimit = createIpRateLimiter(
+  parentRegisterIpHits,
+  20,
+  'Muitas tentativas de cadastro em seguida. Aguarde um minuto e tente novamente.'
+);
+
 // ---------------------------------------------------------------------------
 // Cupom VIP / Parceria (100% OFF com limite de usos)
 // Configuração: VIP_COUPON_CODES="CODIGO:LIMITE,OUTRO:LIMITE" (ex: NOELVIP:10).
@@ -4007,6 +4014,43 @@ async function reserveVipCouponUse(code: string, limit: number): Promise<VipCoup
 export function createApp() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  // Headers de segurança em todas as respostas dinâmicas (auditoria SaaS 2026-12).
+  // Os arquivos estáticos recebem os mesmos headers via vercel.json.
+  // CSP compatível com checkout Mercado Pago (redirect), Google Fonts,
+  // vídeo/áudio (blob/https) e analytics same-origin; frame-ancestors 'none'
+  // impede embutir o site/checkout em iframe de terceiros.
+  app.use((_req: Request, res: Response, next) => {
+    res.setHeader(
+      'Content-Security-Policy',
+      [
+        "default-src 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "script-src 'self' 'unsafe-inline'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "img-src 'self' data: blob: https:",
+        "media-src 'self' data: blob: https:",
+        "connect-src 'self' https: wss:",
+        "worker-src 'self' blob:",
+        "manifest-src 'self'",
+        "form-action 'self' https://www.mercadopago.com.br https://www.mercadolivre.com.br",
+        'upgrade-insecure-requests',
+      ].join('; ')
+    );
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(self), microphone=(self), geolocation=(), payment=(self), usb=(), serial=()'
+    );
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    next();
+  });
 
   if (process.env.VERCEL !== '1' && !digestTimerStarted) {
     digestTimerStarted = true;
@@ -5342,7 +5386,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/parents/register', (req: Request, res: Response) => {
+  app.post('/api/parents/register', checkParentRegisterRateLimit, (req: Request, res: Response) => {
     const token = extractEntitlementTokenFromReq(req);
     const entitlement = verifyEntitlementToken(token);
     if (!entitlement) {
