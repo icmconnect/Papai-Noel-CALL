@@ -4498,6 +4498,8 @@ export function createApp() {
               {
                 title: `Chamada Mágica - ${planSpec.name}`,
                 description: 'Videochamada personalizada do Papai Noel',
+                picture_url: 'https://www.noelchama.com.br/santa-avatar.png',
+                category_id: 'entertainment',
                 quantity: 1,
                 currency_id: 'BRL',
                 unit_price: planSpec.value,
